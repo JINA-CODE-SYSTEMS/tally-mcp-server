@@ -22,6 +22,8 @@
                 <TDLMESSAGE>
                     <REPORT NAME="MyTallyLiveReport">
                         <FORMS>MyForm</FORMS>
+                        <VARIABLE>MCPVoucherNumber</VARIABLE>
+                        <VARIABLE>MCPVoucherType</VARIABLE>
                     </REPORT>
                     <FORM NAME="MyForm">
                         <PARTS>MyPart01</PARTS>
@@ -76,6 +78,12 @@
                     <SYSTEM TYPE="Formulae" NAME="FilterNumber">$VoucherNumber = ##MCPVoucherNumber</SYSTEM>
                     <SYSTEM TYPE="Formulae" NAME="FilterType">$VoucherTypeName = ##MCPVoucherType</SYSTEM>
                     <SYSTEM TYPE="Formulae" NAME="FilterOptionalVouchers">NOT $IsOptional</SYSTEM>
+                    <VARIABLE NAME="MCPVoucherNumber">
+                        <TYPE>String</TYPE>
+                    </VARIABLE>
+                    <VARIABLE NAME="MCPVoucherType">
+                        <TYPE>String</TYPE>
+                    </VARIABLE>
                 </TDLMESSAGE>
             </TDL>
         </DESC>

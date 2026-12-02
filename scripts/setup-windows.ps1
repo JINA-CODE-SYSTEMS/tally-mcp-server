@@ -508,7 +508,7 @@ if ($SkipAgentTask) {
         # Remove any prior registration so re-runs of this script are idempotent
         Invoke-Native { schtasks /Delete /TN $AgentTaskName /F 2>$null | Out-Null }
 
-        $taskAction = "powershell.exe -ExecutionPolicy Bypass -NoProfile -WindowStyle Minimized -File `"$agentScript`""
+        $taskAction = "powershell.exe -ExecutionPolicy Bypass -NoProfile -WindowStyle Hidden -File `"$agentScript`""
         # /RL LIMITED so the task runs with the user's normal token (admin keystrokes don't reach
         # non-elevated Tally windows due to UIPI, and Tally Prime ships unelevated by default).
         # NOTE (#88 H-2): this legacy schtasks path registers an at-logon trigger only - no native

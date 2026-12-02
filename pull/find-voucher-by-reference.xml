@@ -21,6 +21,7 @@
                 <TDLMESSAGE>
                     <REPORT NAME="MyTallyLiveReport">
                         <FORMS>MyForm</FORMS>
+                        <VARIABLE>MCPReference</VARIABLE>
                     </REPORT>
                     <FORM NAME="MyForm">
                         <PARTS>MyPart01</PARTS>
@@ -71,6 +72,9 @@
                     <SYSTEM TYPE="Formulae" NAME="FilterReference">$Reference = ##MCPReference</SYSTEM>
                     <SYSTEM TYPE="Formulae" NAME="FilterCancelledVouchers">NOT $IsCancelled</SYSTEM>
                     <SYSTEM TYPE="Formulae" NAME="FilterOptionalVouchers">NOT $IsOptional</SYSTEM>
+                    <VARIABLE NAME="MCPReference">
+                        <TYPE>String</TYPE>
+                    </VARIABLE>
                 </TDLMESSAGE>
             </TDL>
         </DESC>

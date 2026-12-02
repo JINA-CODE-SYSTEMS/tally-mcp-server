@@ -973,8 +973,13 @@ function Restart-Self {
     # so the new process picks up its own mtime and watches from there.
     $argList = @('-ExecutionPolicy', 'Bypass', '-NoProfile', '-File', $Script:AgentScriptPath)
     if ($WatchDir)    { $argList += @('-WatchDir',    $WatchDir) }
+    # The replacement starts hidden, like the scheduled task's own launch: started Normal it put a
+    # full PowerShell window on screen until it had compiled its helper and could hide itself.
+    # -ShowConsole is carried over, and is the one case where the window should be seen.
+    $windowStyle = 'Hidden'
+    if ($ShowConsole) { $argList += '-ShowConsole'; $windowStyle = 'Normal' }
     try {
-        Start-Process -FilePath 'powershell.exe' -ArgumentList $argList -WindowStyle Normal | Out-Null
+        Start-Process -FilePath 'powershell.exe' -ArgumentList $argList -WindowStyle $windowStyle | Out-Null
     } catch {
         Write-Host "[self-restart] Start-Process failed: $_  (this instance will keep running)"
         return
