@@ -7,6 +7,8 @@ import path from 'node:path';
 import { z } from 'zod';
 import { cacheTable, executeSQL, validateSQL } from './database.mjs';
 import { handlePull, handlePush, jsonToTSV, pingTally, postTallyXML, pushXml, resolveGSTLedgers } from './tally.mjs';
+import { toolJson } from './tool-json.mjs';
+import { educationalDateProblems, makeEducationalModeChecker, describeEducationalRefusal } from './educational-mode.mjs';
 import { buildVoucherXml, buildCancelVoucherXml, buildDeleteVoucherXml, buildAlterVoucherXml, applyPatchToBlock, alterWouldBlankVoucher, blockHasLedgerEntries, deriveRemoteId, findRemoteIdCollisions, voucherBalance, orderEntries, type EntryOrder, isDateInOpenPeriod, findMissingMasters, canonicalizeVoucherMasters, masterKey, resolveMasterNames, referencedLedgers, decodeXmlEntities, escapeXml, xmlName, type VoucherEntry, type VoucherInput, type VoucherPatch } from './voucher.mjs';
 import { MASTER_TAGS, MASTER_COLLECTION_TYPES, planMasterNameRepairs, buildRenameMasterXml, verifyRename, buildMasterNamesCollectionXml, parseMasterNamesFromCollection } from './master.mjs';
 import type { ModelPushResponse } from './models.mjs';
@@ -19,6 +21,7 @@ import { allowedImportRoots, checkImportPath, convertRows, importVouchersInputSh
 import { describeExistingNumber, findManualNumberClash, inBatchNumberClashes, inBatchNumberRefusals, makeDuplicateNumberChecker, makeNumberingResolver, type DuplicateNumberChecker } from './voucher-numbering.mjs';
 import { normalizePartyFields, validatePartyFields, planPartyUpdate, changesFromPlan, buildPartyAlterXml, verifyPartyFields, type PartyRow } from './party.mjs';
 import { waitForInflightWrites } from './write-inflight.mjs';
+import { stateRoot } from './state-dir.mjs';
 
 // Load .env from the install directory by ABSOLUTE path (next to dist/), never relative to the
 // process working directory. Under NSSM the service cwd happens to equal the install directory, so
@@ -43,7 +46,13 @@ const TRUSTED_EXE_ROOTS_AT_STARTUP = process.env.TALLY_ALLOWED_EXE_ROOTS;
 // tree, so the whole subtree is excluded from the allowlist.
 const MCP_INSTALL_ROOT = path.resolve(import.meta.dirname, '..');
 
-dotenv.config({ path: path.join(import.meta.dirname, '../.env'), override: true, quiet: true });
+// Where this install WRITES: the install folder, or the per-user folder a Store (MSIX) install's
+// launcher names in CLAUDALLY_STATE_DIR, since that install's own folder is read-only (#53).
+// Captured before the .env load for the same reason as the allowlist above: .env lives in this
+// folder, so it must not be able to move it.
+const STATE_ROOT = stateRoot();
+
+dotenv.config({ path: path.join(STATE_ROOT, '.env'), override: true, quiet: true });
 
 // Audit logging — logs every tool invocation
 // 'handoff' is a distinct outcome from 'error': the server did everything it could and is
@@ -1551,7 +1560,7 @@ export function applyEntryOrderChoice(
 // The .env this server was loaded from — the same path dotenv reads at startup, so what we write
 // here is what the next start reads.
 export function envFilePath(): string {
-  return path.join(import.meta.dirname, '..', '.env');
+  return path.join(STATE_ROOT, '.env');
 }
 
 // Rewrites ONE key, leaving every other line — comments, ordering, spacing — exactly as it was.
@@ -2144,7 +2153,7 @@ export function showAfterPostBlockedReason(env: NodeJS.ProcessEnv = process.env)
 
 function withShownInTally(result: any, body: any, shownInTally: Record<string, unknown>): any {
   body.shownInTally = shownInTally;
-  return { ...result, content: [{ ...result.content[0], text: JSON.stringify(body) }, ...result.content.slice(1)] };
+  return { ...result, content: [{ ...result.content[0], text: toolJson(body) }, ...result.content.slice(1)] };
 }
 
 async function showAfterPost(tool: string, args: any, result: any): Promise<any> {
@@ -3000,6 +3009,9 @@ async function probeLiveness(): Promise<{ tallyReachable: boolean; agentAlive: b
   return { tallyReachable, agentAlive, agentBusy };
 }
 
+// Whether Tally is in Educational mode (#57). One checker for the process: its answer is cached.
+const isEducationalMode = makeEducationalModeChecker(xml => postTallyXML(xml, { timeoutMs: 5000 }));
+
 // The fields status and get-context add on top of their original contract (epic #44). Every probe is
 // best-effort: a failure leaves a field null, never fails the call.
 async function probeEnvironment(tallyReachable: boolean, agentAlive: boolean, agentBusy?: GuiAgentPingResult['busy']): Promise<Record<string, unknown>> {
@@ -3019,6 +3031,16 @@ async function probeEnvironment(tallyReachable: boolean, agentAlive: boolean, ag
   if (tallyReachable) tallyRunning = remote ? null : true;
   out.tallyRunning = tallyRunning;
   out.xmlServer = tallyReachable ? 'answering' : tallyRunning === true ? 'not-answering' : tallyRunning === false ? 'tally-closed' : 'unknown';
+  // #57: say so up front, so the assistant picks dates Tally will honour and tells the user.
+  if (tallyReachable) {
+    const educational = await isEducationalMode();
+    if (educational === true) {
+      out.educationalMode = true;
+      out.educationalModeNote = 'Tally is in Educational mode (no licence activated): it accepts only the 1st, 2nd and 31st of a month, for voucher dates and for report periods. Tools refuse other dates with EDUCATIONAL_MODE. Tell the user.';
+    } else if (educational === false) {
+      out.educationalMode = false;
+    }
+  }
   // #29
   if (tallyReachable) {
     const id = await fetchCompanyIdentity(activeCompany || null);
@@ -3112,6 +3134,7 @@ export async function getHttpStatusReport(): Promise<{
 //   - AMBIGUOUS        — company-match ambiguity (distinct from the general, host-deterministic AMBIGUOUS_INPUT)
 //   - UNKNOWN          — unclassified fallback; every use is a candidate to reclassify onto a typed code
 export type ToolErrorCode =
+  | 'EDUCATIONAL_MODE'
   // ── spec-10 (H-14) ──
   | 'AGENT_UNREACHABLE'
   | 'TALLY_DOWN'
@@ -3172,6 +3195,7 @@ const TOOL_ERROR_DEFAULTS: Record<ToolErrorCode, { retryable: boolean; message: 
   ENTRY_ORDER_UNSET: { retryable: true, message: 'Nobody has said yet whether this kind of voucher should list credits or debits first.', remedy: 'ASK THE USER which side should lead for THIS voucher type — the answer legitimately differs between receipts, payments, sales and purchases. Explain it only changes how the voucher reads when opened; the posting is identical either way. Then call set-entry-order (with voucherType for just this type, or without it to apply to every type) and retry. An operator can instead set ENTRY_ORDER=credit-first in .env as a blanket default.' },
   GUI_HANDOFF: { retryable: true, message: 'This needs the Tally GUI, which you drive yourself.', remedy: 'Call gui-screenshot to see the current screen, send ONE step with gui-send-keys, screenshot again to confirm the transition, and repeat. Never send a relative sequence into a screen you have not looked at.' },
   PRECONDITION_FAILED: { retryable: true, message: 'A required precondition is not met.' },
+  EDUCATIONAL_MODE: { retryable: true, message: 'Tally is in Educational mode, which accepts only the 1st, 2nd and 31st of a month.', remedy: 'Use dates on the 1st, 2nd or 31st, or activate the Tally licence.' },
   READONLY: { retryable: false, message: 'Write operations are disabled (READONLY_MODE=true).', remedy: 'Unset READONLY_MODE on the server to allow writes.' },
   // spec-10 deterministic-invariant codes (H-14 / H-9)
   OUT_OF_PERIOD: { retryable: false, message: 'The voucher date is outside the company\'s open period.', remedy: 'Use get-period and date the voucher within booksFrom..fyTo.' },
@@ -3218,11 +3242,13 @@ export function errorResult(
   code: ToolErrorCode,
   opts?: { message?: string; retryable?: boolean; remedy?: string; logs?: string; extra?: Record<string, unknown> }
 ) {
-  const env = buildToolError(code, opts);
+  // Through toolJson so a voucher date inside an error reads as a plain local date, in the text and
+  // in the structured copy alike.
+  const text = toolJson(buildToolError(code, opts), null, 2);
   return {
     isError: true as const,
-    content: [{ type: 'text' as const, text: JSON.stringify(env, null, 2) }],
-    structuredContent: env,
+    content: [{ type: 'text' as const, text }],
+    structuredContent: JSON.parse(text) as ToolErrorEnvelope,
   };
 }
 
@@ -3389,7 +3415,7 @@ export async function withIdempotencyKey(
   const { dryRun, what } = opts;
   const replay = (rec: { result: unknown }): ToolResult => {
     opts.onReplay?.();
-    return { content: [{ type: 'text', text: JSON.stringify({ idempotentReplay: true, result: rec.result }) }] };
+    return { content: [{ type: 'text', text: toolJson({ idempotentReplay: true, result: rec.result }) }] };
   };
   const prior = store.get(key);
   if (prior) return replay(prior);
@@ -3522,7 +3548,7 @@ async function executeVoucherOnce(
       const body = opts.dryRun
         ? { dryRun: true, wouldSkip: true, reason: 'ALREADY_EXISTS', reference: args.reference, existing: summary }
         : { skipped: true, reason: 'ALREADY_EXISTS', reference: args.reference, existing: summary };
-      return { content: [{ type: 'text', text: JSON.stringify(body) }] };
+      return { content: [{ type: 'text', text: toolJson(body) }] };
     }
   }
   // (e2) Duplicate manual voucher number (#28). After skipIfExists (an already-booked reference is a skip,
@@ -3559,7 +3585,7 @@ async function executeVoucherOnce(
   const xml = buildVoucherXml(voucher, company, entryOrder.order);
   if (opts.dryRun) {
     // Echo exactly what would be posted; mutate nothing (#96 H-10).
-    return { content: [{ type: 'text', text: JSON.stringify({ dryRun: true, wouldPost: true, balance: bal, voucher, xml }, null, 2) }] };
+    return { content: [{ type: 'text', text: toolJson({ dryRun: true, wouldPost: true, balance: bal, voucher, xml }, null, 2) }] };
   }
   const resp = await pushXml(xml);
   if (!resp.success) {
@@ -3602,15 +3628,15 @@ async function executeVoucherOnce(
   if (args.idempotencyKey && opts.idempotency) {
     try { opts.idempotency.store.put(args.idempotencyKey, result, opts.idempotency.now); } catch {}
   }
-  return { content: [{ type: 'text', text: JSON.stringify(result) }] };
+  return { content: [{ type: 'text', text: toolJson(result) }] };
 }
 
-// File-backed idempotency store singleton (lives in TALLY_DATA_PATH when set, else next to dist/).
+// File-backed idempotency store singleton (lives in TALLY_DATA_PATH when set, else the state folder: next to dist/, or CLAUDALLY_STATE_DIR).
 // One file per key under <dir>/.tally-mcp-idempotency/ (#27); the old single .json is migrated on first use.
 let _idempotencyStore: IdempotencyStore | null = null;
 function getIdempotencyStore(): IdempotencyStore {
   if (!_idempotencyStore) {
-    const dir = process.env.TALLY_DATA_PATH || path.join(import.meta.dirname, '..');
+    const dir = process.env.TALLY_DATA_PATH || STATE_ROOT;
     _idempotencyStore = makeIdempotencyStore(dir);
   }
   return _idempotencyStore;
@@ -3691,7 +3717,7 @@ async function buildVoucherExecOpts(args: { targetCompany?: string; inventory?: 
 // Echoes the exact posting a write WOULD make, without calling Tally (#96 H-10). Used by
 // create-ledger / create-stock-item / create-gst-voucher after their invariants pass.
 function dryRunEcho(template: string, inputParams: Map<string, any>, extra?: object): ToolResult {
-  return { content: [{ type: 'text', text: JSON.stringify({ dryRun: true, wouldPost: true, template, posting: Object.fromEntries(inputParams), ...(extra || {}) }, null, 2) }] };
+  return { content: [{ type: 'text', text: toolJson({ dryRun: true, wouldPost: true, template, posting: Object.fromEntries(inputParams), ...(extra || {}) }, null, 2) }] };
 }
 
 // ── batch voucher execution (#97 H-11) ─────────────────────────────────────
@@ -3866,11 +3892,11 @@ function numberingExecOpts(company: string | undefined, period?: { fyFrom?: stri
   };
 }
 
-// Batch journals (#31) live next to the idempotency records: TALLY_DATA_PATH, else the install folder.
+// Batch journals (#31) live next to the idempotency records: TALLY_DATA_PATH, else the state folder.
 let _batchJournalStore: BatchJournalStore | null = null;
 function getBatchJournalStore(): BatchJournalStore {
   if (!_batchJournalStore) {
-    _batchJournalStore = makeBatchJournalStore(process.env.TALLY_DATA_PATH || path.join(import.meta.dirname, '..'));
+    _batchJournalStore = makeBatchJournalStore(process.env.TALLY_DATA_PATH || STATE_ROOT);
   }
   return _batchJournalStore;
 }
@@ -4018,9 +4044,24 @@ export async function registerMcpServer(): Promise<McpServer> {
   //  - #29: write tools accept expectedCompanyId and refuse with COMPANY_MISMATCH when the target books
   //    are not the ones the caller's instruction sheet was made for.
   //  - #23: voucher writes can show the posted voucher on Tally's screen afterwards.
+  //  - #57: in Tally's Educational mode a date other than the 1st, 2nd or 31st does not fail, it
+  //    quietly returns partial figures. Any tool that takes a date refuses such a call instead.
   const rawRegisterTool = mcpServer.registerTool.bind(mcpServer) as (...a: any[]) => any;
   (mcpServer as any).registerTool = (name: string, config: any, handler: (...a: any[]) => any) => {
     let wrapped = handler;
+    const schema = config.inputSchema ?? {};
+    if (name !== 'tally-raw-xml-probe' && (schema.fromDate || schema.toDate || schema.date || schema.vouchers)) {
+      const inner = wrapped;
+      wrapped = async (args: any, extra: any) => {
+        // A dry run is refused too: saying "this would post" for a date Tally will reject misleads.
+        const problems = educationalDateProblems(args);
+        if (problems.length > 0 && await isEducationalMode() === true) {
+          auditLog(name, args ?? {}, 'denied', 0);
+          return errorResult('EDUCATIONAL_MODE', { ...describeEducationalRefusal(problems), extra: { dates: problems } });
+        }
+        return inner(args, extra);
+      };
+    }
     if (LOCAL_TALLY_ONLY_TOOLS.has(name)) {
       const inner = wrapped;
       wrapped = async (args: any, extra: any) => {
@@ -4091,7 +4132,7 @@ export async function registerMcpServer(): Promise<McpServer> {
         const count = trimmed.includes('\n') ? trimmed.split('\n').length - 1 : 0;
         auditLog('query-database', args, 'success', Date.now() - start);
         return {
-          content: [{ type: 'text', text: JSON.stringify({ count, rows: resp }) }]
+          content: [{ type: 'text', text: toolJson({ count, rows: resp }) }]
         };
       } catch (err) {
         auditLog('query-database', args, 'error', Date.now() - start);
@@ -4199,7 +4240,7 @@ export async function registerMcpServer(): Promise<McpServer> {
           companies
         };
         auditLog('list-available-companies', args, 'success', Date.now() - start);
-        return { content: [{ type: 'text', text: JSON.stringify(summary, null, 2) }] };
+        return { content: [{ type: 'text', text: toolJson(summary, null, 2) }] };
       } catch (err) {
         auditLog('list-available-companies', args, 'error', Date.now() - start);
         return errorResult('UNKNOWN', { message: 'list-available-companies failed.', logs: String(err) });
@@ -4572,7 +4613,7 @@ export async function registerMcpServer(): Promise<McpServer> {
 
         auditLog('open-company-debug', args, 'success', Date.now() - start);
         return {
-          content: [{ type: 'text', text: JSON.stringify(report, null, 2) }]
+          content: [{ type: 'text', text: toolJson(report, null, 2) }]
         };
       } catch (err) {
         auditLog('open-company-debug', args, 'error', Date.now() - start);
@@ -4619,7 +4660,7 @@ export async function registerMcpServer(): Promise<McpServer> {
           });
         }
         auditLog('set-entry-order', args, 'success', Date.now() - start);
-        return { content: [{ type: 'text', text: JSON.stringify({
+        return { content: [{ type: 'text', text: toolJson({
           scope: args.voucherType ? `${args.voucherType} vouchers only` : 'every voucher type without its own answer',
           entryOrder: args.order,
           persistedTo: cfgPath,
@@ -4679,7 +4720,7 @@ export async function registerMcpServer(): Promise<McpServer> {
           note: 'byVoucherType holds what the USER chose and always wins. builtInDefaults are ours, used only where the user has chosen nothing — they write without asking but the write result carries entryOrderNote to relay. Any type in NEITHER list, with no blanket default, is REFUSED on write: ask which side should lead for that type, then call set-entry-order. The answer may differ per type.'
         };
         auditLog('status', args, 'success', Date.now() - start);
-        return { content: [{ type: 'text', text: JSON.stringify(status, null, 2) }] };
+        return { content: [{ type: 'text', text: toolJson(status, null, 2) }] };
       } catch (err) {
         auditLog('status', args, 'error', Date.now() - start);
         return errorResult('UNKNOWN', { message: 'status failed.', logs: String(err) });
@@ -4723,7 +4764,7 @@ export async function registerMcpServer(): Promise<McpServer> {
           note: 'byVoucherType holds what the USER chose and always wins. builtInDefaults are ours, used where the user has chosen nothing. A type in neither, with no blanket default, is REFUSED on write — ask, then call set-entry-order.'
         };
         auditLog('get-context', args, 'success', Date.now() - start);
-        return { content: [{ type: 'text', text: JSON.stringify(context, null, 2) }] };
+        return { content: [{ type: 'text', text: toolJson(context, null, 2) }] };
       } catch (err) {
         auditLog('get-context', args, 'error', Date.now() - start);
         return errorResult('UNKNOWN', { message: 'get-context failed.', logs: String(err) });
@@ -4766,7 +4807,7 @@ export async function registerMcpServer(): Promise<McpServer> {
           });
         }
         auditLog('get-period', args, 'success', Date.now() - start);
-        return { content: [{ type: 'text', text: JSON.stringify(period, null, 2) }], structuredContent: period };
+        return { content: [{ type: 'text', text: toolJson(period, null, 2) }], structuredContent: period };
       } catch (err) {
         auditLog('get-period', args, 'error', Date.now() - start);
         return errorResult('UNKNOWN', { message: 'get-period failed.', logs: String(err) });
@@ -5054,7 +5095,7 @@ export async function registerMcpServer(): Promise<McpServer> {
             activeCompany = decision.resident;
             logs.push(`  Already loaded (matched by ${decision.via}); not restarting.`);
             auditLog('load-company', args, 'success', Date.now() - start);
-            return { content: [{ type: 'text', text: JSON.stringify({ success: true, alreadyLoaded: true, restarted: false, activeCompany: decision.resident, folderId: companyId, note: 'The company is already open in Tally, so Tally was not restarted.' }) }] };
+            return { content: [{ type: 'text', text: toolJson({ success: true, alreadyLoaded: true, restarted: false, activeCompany: decision.resident, folderId: companyId, note: 'The company is already open in Tally, so Tally was not restarted.' }) }] };
           }
           logs.push(`  "${residentByName}" is loaded, but a restart is still needed: ${decision.reason}.`);
         }
@@ -5320,7 +5361,7 @@ export async function registerMcpServer(): Promise<McpServer> {
       }
       else {
         return {
-          content: [{ type: 'text', text: JSON.stringify({ count: rowCount(resp.data), rows: jsonToTSV(resp.data) }) }]
+          content: [{ type: 'text', text: toolJson({ count: rowCount(resp.data), rows: jsonToTSV(resp.data) }) }]
         };
       }
     }
@@ -5355,7 +5396,7 @@ export async function registerMcpServer(): Promise<McpServer> {
         const filtered = filterMasterRows(Array.isArray(resp.data) ? resp.data : [], args.query, args.mode ?? 'substring');
         auditLog('search-master', args, 'success', Date.now() - start);
         return {
-          content: [{ type: 'text', text: JSON.stringify({ count: rowCount(filtered), rows: jsonToTSV(filtered) }) }]
+          content: [{ type: 'text', text: toolJson({ count: rowCount(filtered), rows: jsonToTSV(filtered) }) }]
         };
       } catch (err) {
         auditLog('search-master', args, 'error', Date.now() - start);
@@ -5415,7 +5456,7 @@ export async function registerMcpServer(): Promise<McpServer> {
 
       if (!args.confirm) {
         auditLog('repair-master-names', args, 'dryrun', Date.now() - start);
-        return { content: [{ type: 'text', text: JSON.stringify({
+        return { content: [{ type: 'text', text: toolJson({
           dryRun: true, collection, company: company ?? null, scanned: stored.length,
           wouldRepair: show(repairs), blocked: show(blocked),
           message: repairs.length
@@ -5449,7 +5490,7 @@ export async function registerMcpServer(): Promise<McpServer> {
       }
 
       auditLog('repair-master-names', args, renamed === repairs.length ? 'success' : 'error', Date.now() - start);
-      return { content: [{ type: 'text', text: JSON.stringify({
+      return { content: [{ type: 'text', text: toolJson({
         collection, company: company ?? null, renamed, attempted: repairs.length,
         results, blocked: show(blocked),
       }, null, 2) }] };
@@ -5481,7 +5522,7 @@ export async function registerMcpServer(): Promise<McpServer> {
       }
       else {
         return {
-          content: [{ type: 'text', text: JSON.stringify({ tableID: tableId, count: rowCount(resp.data) }) }]
+          content: [{ type: 'text', text: toolJson({ tableID: tableId, count: rowCount(resp.data) }) }]
         };
       }
     }
@@ -5514,7 +5555,7 @@ export async function registerMcpServer(): Promise<McpServer> {
       }
       else {
         return {
-          content: [{ type: 'text', text: JSON.stringify({ tableID: tableId, count: rowCount(resp.data) }) }]
+          content: [{ type: 'text', text: toolJson({ tableID: tableId, count: rowCount(resp.data) }) }]
         };
       }
     }
@@ -5547,7 +5588,7 @@ export async function registerMcpServer(): Promise<McpServer> {
       }
       else {
         return {
-          content: [{ type: 'text', text: JSON.stringify({ tableID: tableId, count: rowCount(resp.data) }) }]
+          content: [{ type: 'text', text: toolJson({ tableID: tableId, count: rowCount(resp.data) }) }]
         };
       }
     }
@@ -5579,7 +5620,7 @@ export async function registerMcpServer(): Promise<McpServer> {
       }
       else {
         return {
-          content: [{ type: 'text', text: JSON.stringify({ tableID: tableId, count: rowCount(resp.data) }) }]
+          content: [{ type: 'text', text: toolJson({ tableID: tableId, count: rowCount(resp.data) }) }]
         };
       }
     }
@@ -5612,7 +5653,7 @@ export async function registerMcpServer(): Promise<McpServer> {
       }
       else {
         return {
-          content: [{ type: 'text', text: JSON.stringify({ tableID: tableId, count: rowCount(resp.data) }) }]
+          content: [{ type: 'text', text: toolJson({ tableID: tableId, count: rowCount(resp.data) }) }]
         };
       }
     }
@@ -5644,7 +5685,7 @@ export async function registerMcpServer(): Promise<McpServer> {
       }
       else {
         return {
-          content: [{ type: 'text', text: JSON.stringify({ count: rowCount(resp.data), rows: resp.data }) }]
+          content: [{ type: 'text', text: toolJson({ count: rowCount(resp.data), rows: resp.data }) }]
         };
       }
     }
@@ -5676,7 +5717,7 @@ export async function registerMcpServer(): Promise<McpServer> {
       }
       else {
         return {
-          content: [{ type: 'text', text: JSON.stringify({ count: rowCount(resp.data), rows: resp.data }) }]
+          content: [{ type: 'text', text: toolJson({ count: rowCount(resp.data), rows: resp.data }) }]
         };
       }
     }
@@ -5709,7 +5750,7 @@ export async function registerMcpServer(): Promise<McpServer> {
       }
       else {
         return {
-          content: [{ type: 'text', text: JSON.stringify({ tableID: tableId, count: rowCount(resp.data) }) }]
+          content: [{ type: 'text', text: toolJson({ tableID: tableId, count: rowCount(resp.data) }) }]
         };
       }
     }
@@ -5744,7 +5785,7 @@ export async function registerMcpServer(): Promise<McpServer> {
       }
       else {
         return {
-          content: [{ type: 'text', text: JSON.stringify({ tableID: tableId, count: rowCount(resp.data) }) }]
+          content: [{ type: 'text', text: toolJson({ tableID: tableId, count: rowCount(resp.data) }) }]
         };
       }
     }
@@ -5788,7 +5829,7 @@ export async function registerMcpServer(): Promise<McpServer> {
       const rows = Array.isArray(resp.data) ? resp.data : [];
       auditLog('locate-voucher', args, 'success', Date.now() - start);
       return {
-        content: [{ type: 'text', text: JSON.stringify({ count: rows.length, vouchers: rows }) }]
+        content: [{ type: 'text', text: toolJson({ count: rows.length, vouchers: rows }) }]
       };
     }
   );
@@ -5822,7 +5863,7 @@ export async function registerMcpServer(): Promise<McpServer> {
         return errorResult('UNKNOWN', { message: loc.error });
       }
       auditLog('find-voucher-by-reference', args, 'success', Date.now() - start);
-      return { content: [{ type: 'text', text: JSON.stringify({ count: loc.rows.length, exists: loc.rows.length > 0, vouchers: loc.rows }) }] };
+      return { content: [{ type: 'text', text: toolJson({ count: loc.rows.length, exists: loc.rows.length > 0, vouchers: loc.rows }) }] };
     }
   );
 
@@ -5861,7 +5902,7 @@ export async function registerMcpServer(): Promise<McpServer> {
           resp.data.unshift(lastItem);
         }
         return {
-          content: [{ type: 'text', text: JSON.stringify({ tableID: tableId, count: rowCount(resp.data) }) }]
+          content: [{ type: 'text', text: toolJson({ tableID: tableId, count: rowCount(resp.data) }) }]
         };
       }
 
@@ -5903,7 +5944,7 @@ export async function registerMcpServer(): Promise<McpServer> {
           resp.data.unshift(lastItem);
         }
         return {
-          content: [{ type: 'text', text: JSON.stringify({ tableID: tableId, count: rowCount(resp.data) }) }]
+          content: [{ type: 'text', text: toolJson({ tableID: tableId, count: rowCount(resp.data) }) }]
         };
       }
 
@@ -5937,7 +5978,7 @@ export async function registerMcpServer(): Promise<McpServer> {
       }
       else {
         return {
-          content: [{ type: 'text', text: JSON.stringify({ tableID: tableId, count: rowCount(resp.data) }) }]
+          content: [{ type: 'text', text: toolJson({ tableID: tableId, count: rowCount(resp.data) }) }]
         };
       }
     }
@@ -5968,7 +6009,7 @@ export async function registerMcpServer(): Promise<McpServer> {
       }
       else {
         return {
-          content: [{ type: 'text', text: JSON.stringify({ tableID: tableId, count: rowCount(resp.data) }) }]
+          content: [{ type: 'text', text: toolJson({ tableID: tableId, count: rowCount(resp.data) }) }]
         };
       }
     }
@@ -6001,7 +6042,7 @@ export async function registerMcpServer(): Promise<McpServer> {
       }
       else {
         return {
-          content: [{ type: 'text', text: JSON.stringify({ tableID: tableId, count: rowCount(resp.data) }) }]
+          content: [{ type: 'text', text: toolJson({ tableID: tableId, count: rowCount(resp.data) }) }]
         };
       }
     }
@@ -6034,7 +6075,7 @@ export async function registerMcpServer(): Promise<McpServer> {
       }
       else {
         return {
-          content: [{ type: 'text', text: JSON.stringify({ tableID: tableId, count: rowCount(resp.data) }) }]
+          content: [{ type: 'text', text: toolJson({ tableID: tableId, count: rowCount(resp.data) }) }]
         };
       }
     }
@@ -6067,7 +6108,7 @@ export async function registerMcpServer(): Promise<McpServer> {
       }
       else {
         return {
-          content: [{ type: 'text', text: JSON.stringify({ tableID: tableId, count: rowCount(resp.data) }) }]
+          content: [{ type: 'text', text: toolJson({ tableID: tableId, count: rowCount(resp.data) }) }]
         };
       }
     }
@@ -6145,7 +6186,7 @@ export async function registerMcpServer(): Promise<McpServer> {
           const resumable = idempotentResumeTarget(prior.result);
           if (!resumable) {
             auditLog('create-vouchers', { count: args.vouchers.length, idempotentReplay: true }, 'success', Date.now() - start);
-            return { content: [{ type: 'text', text: JSON.stringify({ idempotentReplay: true, result: prior.result }) }] };
+            return { content: [{ type: 'text', text: toolJson({ idempotentReplay: true, result: prior.result }) }] };
           }
           resumeBatchId = resumable;
         }
@@ -6160,7 +6201,7 @@ export async function registerMcpServer(): Promise<McpServer> {
           const done = store.get(batchKey);
           if (done && !idempotentResumeTarget(done.result)) {
             auditLog('create-vouchers', { count: args.vouchers.length, idempotentReplay: true }, 'success', Date.now() - start);
-            return { content: [{ type: 'text', text: JSON.stringify({ idempotentReplay: true, result: done.result }) }] };
+            return { content: [{ type: 'text', text: toolJson({ idempotentReplay: true, result: done.result }) }] };
           }
           return idempotencyInProgressResult(batchKey, keyClaim.retryAfterSec, 'A create-vouchers batch');
         }
@@ -6218,7 +6259,7 @@ export async function registerMcpServer(): Promise<McpServer> {
       // batch is 'success' when every row either posted or was skipped.
       const status = args.dryRun ? 'dryrun' : (batch.aborted || (batch.posted + batch.skipped) < args.vouchers.length ? 'error' : 'success');
       auditLog('create-vouchers', { count: args.vouchers.length, atomic: args.atomic, dryRun: args.dryRun, batchId: batch.batchId, resumeBatchId }, status, Date.now() - start);
-      return { content: [{ type: 'text', text: JSON.stringify(batch, null, 2) }], isError: batch.aborted };
+      return { content: [{ type: 'text', text: toolJson(batch, null, 2) }], isError: batch.aborted };
       } finally {
         if (keyClaim?.ok) keyClaim.reservation.release();
       }
@@ -6291,7 +6332,7 @@ export async function registerMcpServer(): Promise<McpServer> {
         }
         if (outcome.status === 'already_cancelled') {
           auditLog('reverse-voucher', args, 'success', Date.now() - start);
-          return { content: [{ type: 'text', text: JSON.stringify({ success: true, alreadyCancelled: true, masterId: String(outcome.voucher.master_id), voucherNumber: args.voucherNumber, message: 'Voucher is already cancelled — no action taken.' }) }] };
+          return { content: [{ type: 'text', text: toolJson({ success: true, alreadyCancelled: true, masterId: String(outcome.voucher.master_id), voucherNumber: args.voucherNumber, message: 'Voucher is already cancelled — no action taken.' }) }] };
         }
         masterId = String(outcome.voucher.master_id);
       }
@@ -6313,7 +6354,7 @@ export async function registerMcpServer(): Promise<McpServer> {
         return errorResult('PRECONDITION_FAILED', { message: result.message, retryable: false });
       }
       auditLog('reverse-voucher', args, 'success', Date.now() - start);
-      return { content: [{ type: 'text', text: JSON.stringify({ success: true, cancelled: result.cancelled, masterId, voucherNumber: args.voucherNumber }) }] };
+      return { content: [{ type: 'text', text: toolJson({ success: true, cancelled: result.cancelled, masterId, voucherNumber: args.voucherNumber }) }] };
     }
   );
 
@@ -6419,13 +6460,13 @@ export async function registerMcpServer(): Promise<McpServer> {
       const gate = decideDeleteGate({ dryRun: args.dryRun, confirm: args.confirm, hasMasterId: !!argMasterId });
       if (gate === 'dryRun') {
         auditLog('delete-voucher', args, 'dryrun', Date.now() - start);
-        return { content: [{ type: 'text', text: JSON.stringify({ dryRun: true, wouldDelete: preview }) }] };
+        return { content: [{ type: 'text', text: toolJson({ dryRun: true, wouldDelete: preview }) }] };
       }
       if (gate === 'needs_confirm') {
         // Not both masterId AND confirm:true — return the verified preview and require a master_id-bound
         // confirm. This is what prevents deleting a voucher that got renumbered since the preview.
         auditLog('delete-voucher', args, 'denied', Date.now() - start);
-        return { content: [{ type: 'text', text: JSON.stringify({ requiresConfirmation: true, wouldDelete: preview, message: `This will PERMANENTLY delete the voucher above (irreversible). To proceed, re-call delete-voucher with masterId:"${masterId}", voucherType:"${located.voucher_type}", confirm:true.` }) }] };
+        return { content: [{ type: 'text', text: toolJson({ requiresConfirmation: true, wouldDelete: preview, message: `This will PERMANENTLY delete the voucher above (irreversible). To proceed, re-call delete-voucher with masterId:"${masterId}", voucherType:"${located.voucher_type}", confirm:true.` }) }] };
       }
 
       // gate === 'proceed'. Fail closed unless we isolated the exact voucher's export block — never guess
@@ -6458,7 +6499,7 @@ export async function registerMcpServer(): Promise<McpServer> {
         }
         if (interpretDeleteResponse(resp, masterId).status === 'deleted') {
           auditLog('delete-voucher', args, 'success', Date.now() - start);
-          return { content: [{ type: 'text', text: JSON.stringify({ success: true, deleted: resp.deleted, deleteForm: v.name, masterId, voucher: preview }) }] };
+          return { content: [{ type: 'text', text: toolJson({ success: true, deleted: resp.deleted, deleteForm: v.name, masterId, voucher: preview }) }] };
         }
       }
       // None worked — surface every form's raw counters so we can see exactly what this build rejects.
@@ -6530,7 +6571,7 @@ export async function registerMcpServer(): Promise<McpServer> {
 
         if (!(args.confirm === true && args.screenshotConfirmed === true)) {
           auditLog('gui-delete-voucher', args, 'denied', Date.now() - start);
-          return { content: [{ type: 'text', text: JSON.stringify({
+          return { content: [{ type: 'text', text: toolJson({
             requiresConfirmation: true,
             wouldDelete: preview,
             message: `This PERMANENTLY deletes the voucher above by pressing Alt+D in the Tally window. It cannot be undone (an Edit Log company records what was removed, so it can be re-entered, but it is not an undo).`,
@@ -6588,7 +6629,7 @@ export async function registerMcpServer(): Promise<McpServer> {
 
         if (outcome.status === 'deleted') {
           auditLog('gui-delete-voucher', args, 'success', Date.now() - start);
-          return { content: [{ type: 'text', text: JSON.stringify({ success: true, ...common, note: 'Verified: exactly this voucher disappeared and nothing else on that date changed.' }, null, 2) }] };
+          return { content: [{ type: 'text', text: toolJson({ success: true, ...common, note: 'Verified: exactly this voucher disappeared and nothing else on that date changed.' }, null, 2) }] };
         }
         if (outcome.status === 'nothing-happened') {
           auditLog('gui-delete-voucher', args, 'error', Date.now() - start);
@@ -6762,11 +6803,11 @@ export async function registerMcpServer(): Promise<McpServer> {
       const gate = decideDeleteGate({ dryRun: args.dryRun, confirm: args.confirm, hasMasterId: !!argMasterId });
       if (gate === 'dryRun') {
         auditLog('alter-voucher', args, 'dryrun', Date.now() - start);
-        return { content: [{ type: 'text', text: JSON.stringify({ dryRun: true, wouldAlter: preview, forms: variants.map(v => ({ form: v.name, xml: v.xml })) }, null, 2) }] };
+        return { content: [{ type: 'text', text: toolJson({ dryRun: true, wouldAlter: preview, forms: variants.map(v => ({ form: v.name, xml: v.xml })) }, null, 2) }] };
       }
       if (gate === 'needs_confirm') {
         auditLog('alter-voucher', args, 'denied', Date.now() - start);
-        return { content: [{ type: 'text', text: JSON.stringify({ requiresConfirmation: true, wouldAlter: preview, message: `This will REPLACE the content of the voucher above (${changes.join(', ')}). To proceed, re-call alter-voucher with masterId:"${masterId}", voucherType:"${located.voucher_type}", confirm:true.` }) }] };
+        return { content: [{ type: 'text', text: toolJson({ requiresConfirmation: true, wouldAlter: preview, message: `This will REPLACE the content of the voucher above (${changes.join(', ')}). To proceed, re-call alter-voucher with masterId:"${masterId}", voucherType:"${located.voucher_type}", confirm:true.` }) }] };
       }
 
       if ('error' in ex && ex.error) {
@@ -6823,7 +6864,7 @@ export async function registerMcpServer(): Promise<McpServer> {
           // `after`: the date and number the voucher now carries, as YYYY-MM-DD in local time (preview.date
           // is a Date, which JSON turns into a UTC timestamp). Show-after-post opens the Day Book on it.
           const after = { date: args.newDate || isoDate, voucherNumber: args.newVoucherNumber ?? voucherNumber };
-          return { content: [{ type: 'text', text: JSON.stringify({ success: true, altered: outcome.altered, alterForm: v.name, masterId, changes, voucher: preview, after }) }] };
+          return { content: [{ type: 'text', text: toolJson({ success: true, altered: outcome.altered, alterForm: v.name, masterId, changes, voucher: preview, after }) }] };
         }
       }
       auditLog('alter-voucher', args, 'error', Date.now() - start);
@@ -6884,11 +6925,11 @@ export async function registerMcpServer(): Promise<McpServer> {
 
       if (gate.gate === 'dryRun') {
         auditLog('delete-vouchers', args, 'dryrun', Date.now() - start);
-        return { content: [{ type: 'text', text: JSON.stringify({ dryRun: true, count: targets.length, wouldDelete: previews }) }] };
+        return { content: [{ type: 'text', text: toolJson({ dryRun: true, count: targets.length, wouldDelete: previews }) }] };
       }
       if (gate.gate === 'needs_confirm') {
         auditLog('delete-vouchers', args, 'denied', Date.now() - start);
-        return { content: [{ type: 'text', text: JSON.stringify({ requiresConfirmation: true, count: targets.length, wouldDelete: previews, message: gate.error || `This will PERMANENTLY delete ${targets.length} voucher(s) (irreversible). Re-call with masterId on every target, expectedCount:${targets.length}, and confirm:true.` }) }] };
+        return { content: [{ type: 'text', text: toolJson({ requiresConfirmation: true, count: targets.length, wouldDelete: previews, message: gate.error || `This will PERMANENTLY delete ${targets.length} voucher(s) (irreversible). Re-call with masterId on every target, expectedCount:${targets.length}, and confirm:true.` }) }] };
       }
 
       // gate === 'proceed'. Fail closed BEFORE any write if any target is ambiguous / wrong-type / errored
@@ -6924,7 +6965,7 @@ export async function registerMcpServer(): Promise<McpServer> {
         else { failed++; results.push({ master_id: String(r.located.master_id), voucher_type: r.located.voucher_type, voucher_number: r.located.voucher_number, status: 'failed', message: out.message }); }
       }
       auditLog('delete-vouchers', args, failed > 0 ? 'error' : 'success', Date.now() - start);
-      return { content: [{ type: 'text', text: JSON.stringify({ success: failed === 0, deleted, skipped, requiresGui, failed, results }) }] };
+      return { content: [{ type: 'text', text: toolJson({ success: failed === 0, deleted, skipped, requiresGui, failed, results }) }] };
     }
   );
 
@@ -7029,7 +7070,7 @@ export async function registerMcpServer(): Promise<McpServer> {
         if (args.dryRun !== false || args.confirm !== true) {
           auditLog('undo-batch', args, 'dryrun', Date.now() - start);
           const count = summary.wouldDelete.length;
-          return { content: [{ type: 'text', text: JSON.stringify({
+          return { content: [{ type: 'text', text: toolJson({
             dryRun: true, ...summary,
             message: count
               ? `This will PERMANENTLY delete ${count} voucher(s) posted by batch ${journal.batchId}. Show the user the list; to proceed re-call with dryRun:false and confirm:true.`
@@ -7053,7 +7094,7 @@ export async function registerMcpServer(): Promise<McpServer> {
         }
         const problems = out.results.filter(r => r.status !== 'deleted' && r.status !== 'already_gone').length;
         auditLog('undo-batch', { batchId: args.batchId, deleted, problems }, out.halted || problems ? 'error' : 'success', Date.now() - start);
-        return { content: [{ type: 'text', text: JSON.stringify({ success: !out.halted && problems === 0, batchId: journal.batchId, deleted, halted: out.halted, results: out.results }, null, 2) }], isError: out.halted };
+        return { content: [{ type: 'text', text: toolJson({ success: !out.halted && problems === 0, batchId: journal.batchId, deleted, halted: out.halted, results: out.results }, null, 2) }], isError: out.halted };
       } finally {
         lock.release();
       }
@@ -7174,7 +7215,7 @@ export async function registerMcpServer(): Promise<McpServer> {
       };
       const status = dryRun ? 'dryrun' : (batch.aborted || summary.invalid > 0 ? 'error' : 'success');
       auditLog('import-vouchers', { ...audit, batchId: batch.batchId, vouchers: conv.slots.length, invalid: summary.invalid }, status, Date.now() - start);
-      return { content: [{ type: 'text', text: JSON.stringify(body, null, 2) }], isError: !dryRun && !!batch.aborted };
+      return { content: [{ type: 'text', text: toolJson(body, null, 2) }], isError: !dryRun && !!batch.aborted };
     }
   );
 
@@ -7264,7 +7305,7 @@ export async function registerMcpServer(): Promise<McpServer> {
         }
       }
       return {
-        content: [{ type: 'text', text: JSON.stringify({ success: true, created: resp.created, ...(warnings.length ? { warnings } : {}), ...(partyVerification ? { partyVerification } : {}) }) }]
+        content: [{ type: 'text', text: toolJson({ success: true, created: resp.created, ...(warnings.length ? { warnings } : {}), ...(partyVerification ? { partyVerification } : {}) }) }]
       };
     }
   );
@@ -7316,7 +7357,7 @@ export async function registerMcpServer(): Promise<McpServer> {
       }
       auditLog('set-ledger-gst', args, 'success', Date.now() - start);
       return {
-        content: [{ type: 'text', text: JSON.stringify({ success: true, altered: resp.altered ?? resp.created, ledger: args.name, gstDutyHead: args.gstDutyHead }) }]
+        content: [{ type: 'text', text: toolJson({ success: true, altered: resp.altered ?? resp.created, ledger: args.name, gstDutyHead: args.gstDutyHead }) }]
       };
     }
   );
@@ -7420,11 +7461,11 @@ export async function registerMcpServer(): Promise<McpServer> {
       };
       if (!Object.keys(changes).length) {
         auditLog(tool, args, args.dryRun ? 'dryrun' : 'success', Date.now() - start);
-        return { content: [{ type: 'text', text: JSON.stringify({ ...(args.dryRun ? { dryRun: true } : {}), written: false, reason: 'nothing to change', ...summary }, null, 2) }] };
+        return { content: [{ type: 'text', text: toolJson({ ...(args.dryRun ? { dryRun: true } : {}), written: false, reason: 'nothing to change', ...summary }, null, 2) }] };
       }
       if (args.dryRun) {
         auditLog(tool, args, 'dryrun', Date.now() - start);
-        return { content: [{ type: 'text', text: JSON.stringify({ dryRun: true, wouldWrite: changes, ...summary }, null, 2) }] };
+        return { content: [{ type: 'text', text: toolJson({ dryRun: true, wouldWrite: changes, ...summary }, null, 2) }] };
       }
 
       const resp = await pushXml(buildPartyAlterXml(storedName, changes, company));
@@ -7438,7 +7479,7 @@ export async function registerMcpServer(): Promise<McpServer> {
       const after = await readPartyRows(company);
       if (after.error || !after.rows) {
         auditLog(tool, args, 'success', Date.now() - start);
-        return { content: [{ type: 'text', text: JSON.stringify({ success: true, verified: false, note: `Tally accepted the update, but it could not be read back to check it: ${after.error ?? 'no data'}. Ask the user to check the ledger in Tally.`, written: changes, ...summary }, null, 2) }] };
+        return { content: [{ type: 'text', text: toolJson({ success: true, verified: false, note: `Tally accepted the update, but it could not be read back to check it: ${after.error ?? 'no data'}. Ask the user to check the ledger in Tally.`, written: changes, ...summary }, null, 2) }] };
       }
       // An ALTER that missed its target can create a new master instead; a grown party list is the tell.
       if (after.rows.length > before.rows.length) {
@@ -7449,7 +7490,7 @@ export async function registerMcpServer(): Promise<McpServer> {
       const mismatches = verifyPartyFields(row, changes);
       auditLog(tool, args, mismatches.length ? 'error' : 'success', Date.now() - start);
       return {
-        content: [{ type: 'text', text: JSON.stringify({
+        content: [{ type: 'text', text: toolJson({
           success: mismatches.length === 0, verified: mismatches.length === 0, written: changes,
           ...(mismatches.length ? { mismatches, note: 'Tally accepted the update but did not store these fields as sent. Tell the user which fields to enter by hand in Tally.' } : {}),
           ...summary,
@@ -7518,7 +7559,7 @@ export async function registerMcpServer(): Promise<McpServer> {
       }
       auditLog('create-stock-item', args, 'success', Date.now() - start);
       return {
-        content: [{ type: 'text', text: JSON.stringify({ success: true, created: resp.created }) }]
+        content: [{ type: 'text', text: toolJson({ success: true, created: resp.created }) }]
       };
     }
   );
@@ -7701,7 +7742,7 @@ export async function registerMcpServer(): Promise<McpServer> {
       }
       auditLog('create-gst-voucher', args, 'success', Date.now() - start);
       return {
-        content: [{ type: 'text', text: JSON.stringify({ success: true, created: resp.created, lastVchId: resp.lastVchId, taxBreakup: { taxableValue, cgstAmount, sgstAmount, igstAmount, totalInvoiceValue } }) }]
+        content: [{ type: 'text', text: toolJson({ success: true, created: resp.created, lastVchId: resp.lastVchId, taxBreakup: { taxableValue, cgstAmount, sgstAmount, igstAmount, totalInvoiceValue } }) }]
       };
     }
   );
@@ -7738,7 +7779,7 @@ export async function registerMcpServer(): Promise<McpServer> {
           notes: c.notes ?? ''
         }));
         auditLog('list-configured-companies', args, 'success', Date.now() - start);
-        return { content: [{ type: 'text', text: JSON.stringify({ count: out.length, companies: out }, null, 2) }] };
+        return { content: [{ type: 'text', text: toolJson({ count: out.length, companies: out }, null, 2) }] };
       } catch (err) {
         auditLog('list-configured-companies', args, 'error', Date.now() - start);
         return errorResult('UNKNOWN', { message: 'list-configured-companies failed.', logs: String(err) });
@@ -7775,7 +7816,7 @@ export async function registerMcpServer(): Promise<McpServer> {
         auditLog('resolve-company', args, result.kind === 'not-found' ? 'denied' : 'success', Date.now() - start);
         return {
           isError: result.kind === 'not-found',
-          content: [{ type: 'text', text: JSON.stringify(result, null, 2) }]
+          content: [{ type: 'text', text: toolJson(result, null, 2) }]
         };
       } catch (err) {
         auditLog('resolve-company', args, 'error', Date.now() - start);
@@ -7822,7 +7863,7 @@ export async function registerMcpServer(): Promise<McpServer> {
           if (ok) {
             activeCompany = plan.company.name;
             auditLog('use-company', args, 'success', Date.now() - start);
-            return { content: [{ type: 'text', text: JSON.stringify({ success: true, activeCompany, folderId: plan.company.folderId, path: 'already-loaded' }) }] };
+            return { content: [{ type: 'text', text: toolJson({ success: true, activeCompany, folderId: plan.company.folderId, path: 'already-loaded' }) }] };
           }
           // isLoaded was stale — fall through to the appropriate load path below.
           plan.company.isLoaded = false;
@@ -7873,7 +7914,7 @@ export async function registerMcpServer(): Promise<McpServer> {
         // Fast path: already reachable → nothing to do (no agent needed).
         if (await pingTally()) {
           auditLog('open-tally', args, 'success', Date.now() - start);
-          return { content: [{ type: 'text', text: JSON.stringify({ success: true, alreadyRunning: true }) }] };
+          return { content: [{ type: 'text', text: toolJson({ success: true, alreadyRunning: true }) }] };
         }
         const tallyExePath = process.env.TALLY_EXE_PATH || 'C:\\Program Files\\TallyPrimeEditLog\\tally.exe';
         if (!fs.existsSync(tallyExePath)) {
@@ -7924,7 +7965,7 @@ export async function registerMcpServer(): Promise<McpServer> {
           });
         }
         auditLog('open-tally', args, 'success', Date.now() - start);
-        return { content: [{ type: 'text', text: JSON.stringify({ success: true, alreadyRunning: false, launched: true, agentMessage: agentResp?.message ?? '' }) }] };
+        return { content: [{ type: 'text', text: toolJson({ success: true, alreadyRunning: false, launched: true, agentMessage: agentResp?.message ?? '' }) }] };
       } catch (err) {
         auditLog('open-tally', args, 'error', Date.now() - start);
         return errorResult('UNKNOWN', { message: 'open-tally failed.', logs: logs.join('\n') + '\n' + String(err) });
@@ -8018,7 +8059,7 @@ export async function registerMcpServer(): Promise<McpServer> {
         activeCompany = entry.displayName || entry.folderId;
         auditLog('load-company-by-alias', args, 'success', Date.now() - start);
         return {
-          content: [{ type: 'text', text: JSON.stringify({ success: true, alias: entry.alias, folderId: entry.folderId, displayName: entry.displayName ?? '', agentMessage: resp.message }) }]
+          content: [{ type: 'text', text: toolJson({ success: true, alias: entry.alias, folderId: entry.folderId, displayName: entry.displayName ?? '', agentMessage: resp.message }) }]
         };
       } catch (err) {
         auditLog('load-company-by-alias', args, 'error', Date.now() - start);
@@ -8069,7 +8110,7 @@ export async function registerMcpServer(): Promise<McpServer> {
         if (company.isLoaded) {
           activeCompany = company.name;
           auditLog('switch-company', auditArgs, 'success', Date.now() - start);
-          return { content: [{ type: 'text', text: JSON.stringify({ success: true, alreadyResident: true, company: company.name, folderId: company.folderId, switched: false }) }] };
+          return { content: [{ type: 'text', text: toolJson({ success: true, alreadyResident: true, company: company.name, folderId: company.folderId, switched: false }) }] };
         }
 
         // Assemble credentials: explicit args win, else the vault entry for this folder id.
@@ -8153,7 +8194,7 @@ export async function registerMcpServer(): Promise<McpServer> {
         try { nowLoaded = await listLoadedCompanies(); } catch { /* best-effort */ }
         auditLog('switch-company', auditArgs, 'success', Date.now() - start);
         return {
-          content: [{ type: 'text', text: JSON.stringify({
+          content: [{ type: 'text', text: toolJson({
             success: true, switched: true, company: company.name, folderId: company.folderId,
             attempts, loadedCompanies: nowLoaded, agentMessage: outcome.message
           }) }]
@@ -8270,7 +8311,7 @@ export async function registerMcpServer(): Promise<McpServer> {
         return errorResult('UNKNOWN', { message: resp.message || 'sendkeys failed.' });
       }
       auditLog('gui-send-keys', redacted, 'success', Date.now() - start);
-      return { content: [{ type: 'text', text: JSON.stringify({ success: true, message: resp.message }) }] };
+      return { content: [{ type: 'text', text: toolJson({ success: true, message: resp.message }) }] };
     }
   );
 
@@ -8300,18 +8341,18 @@ export async function registerMcpServer(): Promise<McpServer> {
         const entry = resolveVaultEntry(registry, args.company);
         if (!entry) {
           auditLog('unlock-stored-credentials', auditArgs, 'denied', Date.now() - start);
-          return { content: [{ type: 'text', text: JSON.stringify({ noStoredCredentials: true, reason: 'no configured company matched — ask the user for the password', company: args.company }) }] };
+          return { content: [{ type: 'text', text: toolJson({ noStoredCredentials: true, reason: 'no configured company matched — ask the user for the password', company: args.company }) }] };
         }
         if (!entry.passwordEnc) {
           auditLog('unlock-stored-credentials', auditArgs, 'success', Date.now() - start);
-          return { content: [{ type: 'text', text: JSON.stringify({ noStoredCredentials: true, reason: 'company configured but has no stored password — ask the user', alias: entry.alias }) }] };
+          return { content: [{ type: 'text', text: toolJson({ noStoredCredentials: true, reason: 'company configured but has no stored password — ask the user', alias: entry.alias }) }] };
         }
         let plaintextPassword = '';
         try {
           plaintextPassword = await decryptPasswordViaDpapi(entry.passwordEnc);
         } catch {
           auditLog('unlock-stored-credentials', auditArgs, 'error', Date.now() - start);
-          return { content: [{ type: 'text', text: JSON.stringify({ failed: true, reason: 'stored password could not be decrypted — ask the user, or fix via tray > Manage Companies' }) }], isError: true };
+          return { content: [{ type: 'text', text: toolJson({ failed: true, reason: 'stored password could not be decrypted — ask the user, or fix via tray > Manage Companies' }) }], isError: true };
         }
         // Type the creds locally via the agent's sendkeys action. The secret is injected server-side
         // into the IPC and is never returned to the caller nor logged. This does NOT navigate — it
@@ -8332,10 +8373,10 @@ export async function registerMcpServer(): Promise<McpServer> {
         }
         if (resp.status !== 'success') {
           auditLog('unlock-stored-credentials', auditArgs, 'error', Date.now() - start);
-          return { content: [{ type: 'text', text: JSON.stringify({ failed: true, reason: resp.message }) }], isError: true };
+          return { content: [{ type: 'text', text: toolJson({ failed: true, reason: resp.message }) }], isError: true };
         }
         auditLog('unlock-stored-credentials', auditArgs, 'success', Date.now() - start);
-        return { content: [{ type: 'text', text: JSON.stringify({ unlocked: true, hint: 'Confirm with gui-screenshot that the company loaded.' }) }] };
+        return { content: [{ type: 'text', text: toolJson({ unlocked: true, hint: 'Confirm with gui-screenshot that the company loaded.' }) }] };
       } catch {
         auditLog('unlock-stored-credentials', auditArgs, 'error', Date.now() - start);
         return errorResult('UNKNOWN', { message: 'unlock-stored-credentials failed.' });

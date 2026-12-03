@@ -91,6 +91,13 @@ $command = 'apply'
 if ($Remove) { $command = 'remove' }
 
 $cliArgs = @($cli, $command, '--target', $Target, '--install-root', $InstallDir, '--node', $bundledNode, '--json')
+# Microsoft Store (MSIX) install (#53): the entry names the claudally-mcp.exe launcher, reached
+# through an alias whose path never changes, because the package's own path changes with every
+# update. The engine then also refuses to create a config folder under AppData (Windows would give
+# the package a private copy no other app sees) and reports "open the app once first" instead.
+if ($env:CLAUDALLY_PACKAGED -eq '1') {
+    $cliArgs += @('--launch-command', (Join-Path $env:LOCALAPPDATA 'Microsoft\WindowsApps\claudally-mcp.exe'))
+}
 if ($Workspace) { $cliArgs += @('--workspace', $Workspace) }
 
 # --allow-comment-loss is deliberately NOT passed. The engine refuses to rewrite a config carrying

@@ -44,6 +44,7 @@ import os from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import dotenv from 'dotenv';
+import { stateRoot } from './state-dir.mjs';
 
 // Minimal path interface so path handling can be unit-tested under both win32 and posix semantics
 // on whatever OS CI happens to run. Mirrors the PathLike in mcp.mts:420 (kept local rather than
@@ -486,6 +487,34 @@ export function targetById(id: string): ClientTarget | undefined {
   return CLIENT_TARGETS.find(t => t.id === id);
 }
 
+/**
+ * The command a Microsoft Store (MSIX) install is started with (#53). A packaged app lives in
+ * WindowsApps\<name>_<version>_..., which changes on every update, so its client entry cannot name
+ * node and a script path. It names this launcher, reached through an app execution alias at a path
+ * that never changes, and carries no arguments.
+ */
+export const PACKAGED_LAUNCHER = 'claudally-mcp.exe';
+
+/** The stdio launch line for a Store (MSIX) install: the launcher alias, no arguments. */
+export function packagedLaunchSpec(launcherCommand: string): LaunchSpec {
+  return { command: launcherCommand, args: [] };
+}
+
+/**
+ * Is `file` inside the user's AppData (Roaming or Local)? A packaged app's writes there are
+ * virtualised: a FOLDER it creates is private to the package and no other app ever sees it, while a
+ * file in a folder that already exists passes through (measured for #53 on Windows 10 and 11).
+ */
+export function appDataHolds(file: string, env: NodeJS.ProcessEnv = process.env, p: PathLike = path): boolean {
+  const fold = (v: string) => (p.sep === String.fromCharCode(92) ? v.toLowerCase() : v);
+  const target = fold(p.resolve(file));
+  return [env.APPDATA, env.LOCALAPPDATA].some(root => {
+    if (!root) return false;
+    const r = fold(p.resolve(root));
+    return target.startsWith(r.endsWith(p.sep) ? r : r + p.sep);
+  });
+}
+
 /** The stdio launch line for a local install: `node <installRoot>/dist/index.mjs` (see src/index.mts). */
 export function localLaunchSpec(installRoot: string, nodeExe: string = process.execPath, p: PathLike = path): LaunchSpec {
   return { command: nodeExe, args: [p.join(installRoot, 'dist', 'index.mjs')] };
@@ -810,6 +839,9 @@ type Identity = { kind: 'script'; tail: string } | { kind: 'url'; url: string } 
 // not as a stranger's entry we must not touch. Case-folding is correct on Windows and merely
 // generous on posix, which is the safe direction: the worst case there is that we update an entry
 // we ourselves planted.
+/** scriptTail() of the script every Claudally entry launches, however it is launched. */
+const OUR_SCRIPT_TAIL = 'dist/index.mjs';
+
 function scriptTail(raw: string): string {
   const segments = raw.replace(/\\/g, '/').split('/').filter(s => s.length > 0);
   return segments.slice(-2).join('/').toLowerCase();
@@ -828,7 +860,14 @@ export function entryIdentity(entry: unknown): Identity {
   if (script) return { kind: 'script', tail: scriptTail(script) };
   // No script argument: a launcher-style entry ("tally-mcp.exe", "npx some-server"). Fall back to
   // the command so those still compare against each other instead of collapsing into "unknown".
-  if (typeof entry.command === 'string' && entry.command.trim() !== '') return { kind: 'script', tail: scriptTail(entry.command) };
+  if (typeof entry.command === 'string' && entry.command.trim() !== '') {
+    // Our own Store launcher is the same server as `node .../dist/index.mjs`, so the two share one
+    // identity: moving between the classic installer and the Store build must read as OUR entry
+    // needing an update, not as a stranger's entry we refuse to touch.
+    const base = entry.command.replace(/\\/g, '/').split('/').pop()!.trim().toLowerCase();
+    if (base === PACKAGED_LAUNCHER) return { kind: 'script', tail: OUR_SCRIPT_TAIL };
+    return { kind: 'script', tail: scriptTail(entry.command) };
+  }
   return { kind: 'unknown' };
 }
 
@@ -1114,6 +1153,11 @@ export interface CliOptions {
   targets: string[];
   installRoot: string;
   nodeExe: string;
+  /**
+   * A Store (MSIX) install: write this launcher command instead of `node <installRoot>/dist/index.mjs`,
+   * and never CREATE a config folder under AppData (the package would be the only one to see it).
+   */
+  launchCommand?: string;
   workspace?: string;
   /**
    * Override for %APPDATA%, so a caller can act on ANOTHER user's Claude Desktop config.
@@ -1190,6 +1234,7 @@ export function parseCliArgs(argv: string[]): CliOptions {
     else if (a === '--require-install-root') opts.requireInstallRoot = true;
     else if (a === '--install-root') opts.installRoot = value(a);
     else if (a === '--node') opts.nodeExe = value(a);
+    else if (a === '--launch-command') opts.launchCommand = value(a);
     else if (a.startsWith('-')) throw new Error(`unknown option: ${a}`);
     else throw new Error(`unexpected argument: ${a}`);
   }
@@ -1207,7 +1252,7 @@ export function parseCliArgs(argv: string[]): CliOptions {
 const CLI_COMMANDS = ['detect', 'status', 'apply', 'remove', 'show'];
 
 const USAGE = 'usage: node dist/client-config.mjs <detect|status|apply|remove|show> [--target claude-desktop|cursor|windsurf|lmstudio|vscode|apps|all]'
-  + ' [--workspace DIR] [--appdata DIR] [--home DIR] [--program-files DIR] [--require-install-root] [--install-root DIR] [--node PATH] [--json] [--dry-run] [--allow-comment-loss]\n';
+  + ' [--workspace DIR] [--appdata DIR] [--home DIR] [--program-files DIR] [--require-install-root] [--install-root DIR] [--node PATH] [--launch-command PATH] [--json] [--dry-run] [--allow-comment-loss]\n';
 
 /** The environment the targets see: the real one, with --appdata and --program-files applied. Undefined when neither is given. */
 function cliEnv(opts: CliOptions): NodeJS.ProcessEnv | undefined {
@@ -1235,10 +1280,11 @@ export function runCli(argv: string[]): number {
     process.stderr.write(`unknown command: ${opts.command}\n${USAGE}`);
     return 1;
   }
-  const launch = localLaunchSpec(opts.installRoot, opts.nodeExe);
+  const launch = opts.launchCommand ? packagedLaunchSpec(opts.launchCommand) : localLaunchSpec(opts.installRoot, opts.nodeExe);
   // `show` touches no client config at all, so it returns before any target is resolved.
   if (opts.command === 'show') {
-    const details = connectionDetails(launch, readInstallEnv(opts.installRoot));
+    // A Store install keeps .env in its state folder, not next to dist/ (#53).
+    const details = connectionDetails(launch, readInstallEnv(stateRoot(process.env, opts.installRoot)));
     process.stdout.write(opts.json ? JSON.stringify({ command: 'show', ...details }, null, 2) + '\n' : formatConnectionDetails(details));
     return 0;
   }
@@ -1272,6 +1318,15 @@ export function runCli(argv: string[]): number {
       try {
         if (opts.command === 'detect') {
           report.push({ target: id, file, exists: fs.existsSync(file), ...(appFolders !== undefined ? { installed } : {}) });
+          continue;
+        }
+        // A Store install must not create a config folder under AppData: Windows would give the
+        // package a private copy, we would report success, and the app would never see the entry.
+        // The folder appears the first time the app itself runs, so say that instead.
+        if (opts.launchCommand && (opts.command === 'apply' || opts.command === 'status')
+          && appDataHolds(file, ctx.env ?? process.env) && !fs.existsSync(path.dirname(file))) {
+          report.push({ target: id, file, changed: false, wrote: false, backup: null, needsFirstRun: true,
+            skipped: `${target.label} has not created its settings folder yet (${path.dirname(file)}). Open ${target.label} once, close it, then connect again.` });
           continue;
         }
         // `status` is `apply --dry-run`: same parse, same ownership test, no write. One code path, so

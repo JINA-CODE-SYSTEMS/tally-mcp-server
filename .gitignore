@@ -16,6 +16,10 @@ installer-staging/
 dist-installer/
 # Claude Desktop extension, built from mcpb/ by scripts/build-mcpb.mjs.
 dist-mcpb/
+msix-staging/
+dist-msix/
+dist-msix-store/
+dist-surface/
 
 # Local-only Claude Code state (per-developer tooling config).
 # Anchored to the repo root: unanchored patterns match at any depth, and an
@@ -33,6 +37,7 @@ site/tally-feeding.plugin
 
 # The Claude plugin archive is a BUILD ARTIFACT, built from plugin/. Never commit it.
 /tally-feeding.plugin
+msix-staging-cache/
 
 # Batch journals and idempotency records written when the server runs from a checkout
 .tally-mcp-batches/
