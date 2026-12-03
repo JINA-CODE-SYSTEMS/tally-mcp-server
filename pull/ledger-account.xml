@@ -21,6 +21,7 @@
                 <TDLMESSAGE>
                     <REPORT NAME="MyTallyLiveReport">
                         <FORMS>MyForm</FORMS>
+                        <VARIABLE>MCPLedgerName</VARIABLE>
                     </REPORT>
                     <FORM NAME="MyForm">
                         <PARTS>MyPart01</PARTS>
@@ -133,6 +134,9 @@
                     <SYSTEM TYPE="Formulae" NAME="FilterCGST">$$IsSysNameEqual:$LedgerGSTDutyHead:$$SysName:CGST</SYSTEM>
                     <SYSTEM TYPE="Formulae" NAME="FilterSGST">$$IsSysNameEqual:$LedgerGSTDutyHead:$$SysName:SGST OR $$IsSysNameEqual:$LedgerGSTDutyHead:$$SysName:UTGST</SYSTEM>
                     <SYSTEM TYPE="Formulae" NAME="FilterIGST">$$IsSysNameEqual:$LedgerGSTDutyHead:$$SysName:IGST</SYSTEM>
+                    <VARIABLE NAME="MCPLedgerName">
+                        <TYPE>String</TYPE>
+                    </VARIABLE>
                 </TDLMESSAGE>
             </TDL>
         </DESC>

@@ -21,6 +21,7 @@
                 <TDLMESSAGE>
                     <REPORT NAME="MyTallyLiveReport">
                         <FORMS>MyForm</FORMS>
+                        <VARIABLE>MCPRemoteId</VARIABLE>
                     </REPORT>
                     <FORM NAME="MyForm">
                         <PARTS>MyPart01</PARTS>
@@ -81,6 +82,9 @@
                         <FILTER>FilterRemoteId</FILTER>
                     </COLLECTION>
                     <SYSTEM TYPE="Formulae" NAME="FilterRemoteId">$RemoteID = ##MCPRemoteId OR $Guid = ##MCPRemoteId</SYSTEM>
+                    <VARIABLE NAME="MCPRemoteId">
+                        <TYPE>String</TYPE>
+                    </VARIABLE>
                 </TDLMESSAGE>
             </TDL>
         </DESC>

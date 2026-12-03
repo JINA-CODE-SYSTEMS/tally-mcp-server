@@ -20,6 +20,7 @@
                 <TDLMESSAGE>
                     <REPORT NAME="MyTallyLiveReport">
                         <FORMS>MyForm</FORMS>
+                        <VARIABLE>MCPItemName</VARIABLE>
                     </REPORT>
                     <FORM NAME="MyForm">
                         <PARTS>MyPart01</PARTS>
@@ -43,6 +44,9 @@
                         <FILTER>FltrItemName</FILTER>
                     </COLLECTION>
                     <SYSTEM TYPE="Formulae" NAME="FltrItemName">$$IsEqual:$Name:##MCPItemName</SYSTEM>
+                    <VARIABLE NAME="MCPItemName">
+                        <TYPE>String</TYPE>
+                    </VARIABLE>
                 </TDLMESSAGE>
             </TDL>
         </DESC>

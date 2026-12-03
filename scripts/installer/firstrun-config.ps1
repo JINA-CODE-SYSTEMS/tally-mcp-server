@@ -1311,9 +1311,15 @@ If you're a developer testing changes to firstrun-config.ps1 itself, either:
             # Best-effort cleanup of any stale registration. SilentlyContinue handles "not found".
             Unregister-ScheduledTask -TaskName $AgentTaskName -Confirm:$false -ErrorAction SilentlyContinue | Out-Null
 
+            # -WindowStyle Hidden, not Minimized. The agent hides its own console, but only after it
+            # has compiled its native helper - one to three seconds on an ordinary PC - and until then
+            # a Minimized start leaves a PowerShell window on the taskbar. That happened at every
+            # logon, on every self-restart, and once a minute whenever the heartbeat below started a
+            # duplicate that then waited on the single-instance mutex. Users reported it as a
+            # terminal that opens and closes by itself.
             $taskAction = New-ScheduledTaskAction `
                 -Execute 'powershell.exe' `
-                -Argument "-ExecutionPolicy Bypass -NoProfile -WindowStyle Minimized -File `"$agentScript`""
+                -Argument "-ExecutionPolicy Bypass -NoProfile -WindowStyle Hidden -File `"$agentScript`""
             # At-logon trigger is the reliable baseline. Crash-supervision (#88 H-2) is added on top via
             # RestartCount/Interval + an optional 1-min heartbeat - but BOTH are built best-effort so a
             # picky Windows build can never abort registration (which previously left the task unregistered).

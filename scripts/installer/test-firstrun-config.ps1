@@ -261,7 +261,7 @@ function Add-FakeTask([string]$Name, [string]$User, [string]$Root, [string]$Scri
     $global:FrcTasks[$Name] = [pscustomobject]@{
         TaskName  = $Name
         Principal = [pscustomobject]@{ UserId = $User }
-        Actions   = @([pscustomobject]@{ Arguments = "-ExecutionPolicy Bypass -NoProfile -WindowStyle Minimized -File `"$(Join-Path $Root $Script)`"" })
+        Actions   = @([pscustomobject]@{ Arguments = "-ExecutionPolicy Bypass -NoProfile -WindowStyle Hidden -File `"$(Join-Path $Root $Script)`"" })
     }
 }
 
