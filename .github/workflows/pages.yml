@@ -37,7 +37,7 @@ jobs:
     runs-on: ubuntu-latest
     environment:
       name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+      url: ${{ steps.deployment.outputs.page_url || steps.deployment2.outputs.page_url || steps.deployment3.outputs.page_url }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -148,25 +148,32 @@ jobs:
         with:
           path: site
 
-      # The deploy step looks the upload up by name through the API, and on 3 December 2026 that
-      # listing lagged the upload by more than a second: every deploy failed with "No artifacts named
-      # github-pages were found", and the site kept offering an old release. Wait until the upload is
-      # listed before deploying. Not fatal on its own: if the listing cannot be read, the deploy
-      # still gets its chance.
-      - name: Wait until the upload is listed
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          for attempt in $(seq 1 30); do
-            count=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?name=github-pages" --jq '.total_count' 2>/dev/null || echo 0)
-            if [ "${count:-0}" -ge 1 ]; then
-              echo "Listed after $attempt check(s)."
-              exit 0
-            fi
-            sleep 5
-          done
-          echo "::warning::The upload was still not listed after 150 seconds; trying the deploy anyway."
-
+      # On 3 December 2026 the deploy step failed six times out of seven with "No artifacts named
+      # github-pages were found", one second after the upload above had succeeded, and the site kept
+      # offering an old release. Waiting until the API listed the upload did not help: it was listed,
+      # and the deploy step still saw none. A run that was re-run could see its upload a few minutes
+      # later, so the deploy is tried up to three times, a minute or more apart. Only the last
+      # attempt can fail the job.
       - name: Deploy to GitHub Pages
         id: deployment
+        continue-on-error: true
+        uses: actions/deploy-pages@v5
+
+      - name: Wait before a second attempt
+        if: steps.deployment.outcome == 'failure'
+        run: sleep 60
+
+      - name: Deploy to GitHub Pages (second attempt)
+        id: deployment2
+        if: steps.deployment.outcome == 'failure'
+        continue-on-error: true
+        uses: actions/deploy-pages@v5
+
+      - name: Wait before a third attempt
+        if: steps.deployment.outcome == 'failure' && steps.deployment2.outcome == 'failure'
+        run: sleep 120
+
+      - name: Deploy to GitHub Pages (third attempt)
+        id: deployment3
+        if: steps.deployment.outcome == 'failure' && steps.deployment2.outcome == 'failure'
         uses: actions/deploy-pages@v5
