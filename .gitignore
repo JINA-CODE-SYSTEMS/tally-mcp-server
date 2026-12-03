@@ -33,3 +33,7 @@ site/tally-feeding.plugin
 
 # The Claude plugin archive is a BUILD ARTIFACT, built from plugin/. Never commit it.
 /tally-feeding.plugin
+
+# Batch journals and idempotency records written when the server runs from a checkout
+.tally-mcp-batches/
+.tally-mcp-idempotency/

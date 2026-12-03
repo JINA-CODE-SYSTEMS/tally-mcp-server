@@ -42,6 +42,16 @@ const generateRandomString = (): string => {
     return 't_' + crypto.randomUUID().replace(/-/g, '');
 };
 
+/**
+ * The day number DuckDB stores for a date: days since 1970-01-01, counted from the date's LOCAL
+ * calendar day. Tally's dates are parsed as local midnight, and local midnight is still the
+ * previous day in UTC anywhere ahead of UTC. Dividing getTime() by a day therefore stored every
+ * date one day early in India (UTC+5:30): a voucher of 1 November read back as 31 October.
+ */
+export function calendarDaysSinceEpoch(value: Date): number {
+    return Math.round(Date.UTC(value.getFullYear(), value.getMonth(), value.getDate()) / (1000 * 60 * 60 * 24));
+}
+
 export function cacheTable(reportName: string, data: any[]): Promise<string> {
 
     return new Promise<string>(async (resolve, reject) => {
@@ -98,8 +108,7 @@ export function cacheTable(reportName: string, data: any[]): Promise<string> {
                     }
                     else if (col.datatype === 'date') {
                         if (typeof value === 'object' && value instanceof Date) {
-                            // calculate days since epoch from value
-                            const daysSinceEpoch = Math.floor(value.getTime() / (1000 * 60 * 60 * 24));
+                            const daysSinceEpoch = calendarDaysSinceEpoch(value);
                             const _value = new duckdb.DuckDBDateValue(daysSinceEpoch);
                             dbAppender.appendDate(_value);
                         }
