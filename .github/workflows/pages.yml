@@ -148,6 +148,25 @@ jobs:
         with:
           path: site
 
+      # The deploy step looks the upload up by name through the API, and on 3 December 2026 that
+      # listing lagged the upload by more than a second: every deploy failed with "No artifacts named
+      # github-pages were found", and the site kept offering an old release. Wait until the upload is
+      # listed before deploying. Not fatal on its own: if the listing cannot be read, the deploy
+      # still gets its chance.
+      - name: Wait until the upload is listed
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for attempt in $(seq 1 30); do
+            count=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?name=github-pages" --jq '.total_count' 2>/dev/null || echo 0)
+            if [ "${count:-0}" -ge 1 ]; then
+              echo "Listed after $attempt check(s)."
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "::warning::The upload was still not listed after 150 seconds; trying the deploy anyway."
+
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v5
