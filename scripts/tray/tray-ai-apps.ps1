@@ -210,7 +210,7 @@ function Invoke-ConnectApp {
 
     $app = Get-AiAppDefinitions | Where-Object { $_.Target -eq $Target } | Select-Object -First 1
     $nowConfigured = $false
-    if ($app) { $nowConfigured = ((Test-ConfigFilesPointHere -Files $app.Configs -InstallRoot $InstallDir) -eq $true) }
+    if ($app) { $nowConfigured = ((Test-ConfigFilesPointHere -Files $app.Configs -InstallRoot $Script:OwnEntryNeedle) -eq $true) }
 
     if ($exitCode -ne 0 -or -not $nowConfigured) {
         $ans = [System.Windows.Forms.MessageBox]::Show(
@@ -281,7 +281,7 @@ function Invoke-LateInstallOffers {
             if ($app.Key -notin @('cursor', 'windsurf', 'lmstudio')) { continue }
             if (-not $app.Installed) { continue }
             if ($st.offered.ContainsKey($app.Key)) { continue }
-            $cfg = Test-ConfigFilesPointHere -Files $app.Configs -InstallRoot $InstallDir
+            $cfg = Test-ConfigFilesPointHere -Files $app.Configs -InstallRoot $Script:OwnEntryNeedle
             if ($cfg -ne $false) { continue }   # connected already, or we cannot tell: do not nag
             $st.offered[$app.Key] = (Get-Date).ToString('o')
             Save-TrayState -St $st

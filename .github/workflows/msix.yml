@@ -1,0 +1,147 @@
+name: MSIX package
+
+# Builds Claudally as a Microsoft Store (MSIX) package and installs it for real on the runner (#53).
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - packaging/msix/**
+      - scripts/msix/**
+      - scripts/tray/**
+      - scripts/installer/connect-client.ps1
+      - src/state-dir.mts
+      - src/client-config.mts
+      - src/index.mts
+      - .github/workflows/msix.yml
+  push:
+    branches: [main]
+    paths:
+      - packaging/msix/**
+      - scripts/msix/**
+      - scripts/tray/**
+      - scripts/installer/connect-client.ps1
+      - src/state-dir.mts
+      - src/client-config.mts
+      - src/index.mts
+      - .github/workflows/msix.yml
+  workflow_dispatch:
+
+concurrency:
+  group: msix-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-install:
+    name: Build and install MSIX
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7.1.0
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Build the package
+        shell: powershell
+        run: ./scripts/msix/build-msix.ps1
+
+      # The Store connect rules that depend on AppData only run on Windows.
+      - name: Unit tests
+        run: npm test
+
+      - name: Install it and check it works
+        shell: powershell
+        run: |
+          $msix = Get-ChildItem -Path dist-msix -Filter '*.msix' | Select-Object -First 1
+          if (-not $msix) { throw 'no .msix was built' }
+          ./scripts/msix/test-msix-install.ps1 -Msix $msix.FullName
+
+      # The same staged files as a zip for a test on a real PC with Tally and Claude Desktop, plus
+      # the script that runs it. The script is run here first, unattended, so a syntax error or a
+      # broken step is found in CI and not on somebody's desk.
+      - name: Bundle for a real-PC test
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $test = Join-Path 'msix-staging' '_test'
+          New-Item -ItemType Directory -Path $test -Force | Out-Null
+          Copy-Item scripts/msix/mcp-call.mjs, scripts/msix/surface/run-store-test.ps1, scripts/msix/surface/screenshots-build.ps1 -Destination $test
+          New-Item -ItemType Directory -Path dist-surface -Force | Out-Null
+          tar -a -c -f dist-surface/claudally-store-test.zip -C msix-staging .
+          if ($LASTEXITCODE -ne 0) { throw 'zip failed' }
+          Copy-Item scripts/msix/surface/run-claudally-store-test.cmd, scripts/msix/surface/install-claudally-store-build.cmd, scripts/msix/surface/remove-claudally-store-build.cmd dist-surface/
+          Get-ChildItem dist-surface | Format-Table Name, Length
+
+      - name: Self-test the real-PC bundle (unattended)
+        shell: powershell
+        timeout-minutes: 15
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock' -Force | Out-Null
+          Set-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock' -Name 'AllowDevelopmentWithoutDevLicense' -Value 1 -Type DWord
+          $dest = Join-Path $env:RUNNER_TEMP 'storetest'
+          New-Item -ItemType Directory -Path $dest -Force | Out-Null
+          tar -xf dist-surface/claudally-store-test.zip -C $dest
+          if ($LASTEXITCODE -ne 0) { throw 'unzip failed' }
+          & (Join-Path $dest '_test\run-store-test.ps1') -Unattended
+          # The screenshots install and its removal, on the same unpacked bundle.
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $dest '_test\screenshots-build.ps1') -Unattended
+          if ($LASTEXITCODE -ne 0) { throw "screenshots install failed ($LASTEXITCODE)" }
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $dest '_test\screenshots-build.ps1') -Remove -Unattended
+          if ($LASTEXITCODE -ne 0) { throw "screenshots removal failed ($LASTEXITCODE)" }
+          $report = Get-ChildItem -Path ([Environment]::GetFolderPath('Desktop')), (Join-Path $env:USERPROFILE 'ClaudallyStoreTest-out') -Filter 'claudally-store-test-report.json' -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $report) { throw 'the test produced no report' }
+          $r = Get-Content -LiteralPath $report.FullName -Raw | ConvertFrom-Json
+          Get-Content -LiteralPath $report.FullName -Raw
+          if ($r.failed) { throw "the real-PC test script failed: $($r.failed)" }
+          if (-not $r.tray.firstRunSettingsWritten) { throw 'the tray did not write first-run settings' }
+          if (-not $r.tray.running) { throw 'the tray was not found running after it started' }
+          if (-not $r.serverHidden.result.ok) { throw 'the hidden server run did not complete a handshake' }
+          if (-not $r.restore.packageRemoved) { throw 'the test package was not removed' }
+
+      - name: Upload the real-PC test bundle
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: claudally-store-test-bundle
+          path: dist-surface/
+          if-no-files-found: warn
+          retention-days: 14
+
+      # The package for a Store upload: same payload, the identity Partner Center issued, unsigned
+      # (the Store signs it). Installed here too, under a throwaway certificate, to prove that identity works.
+      - name: Build the Store package
+        shell: powershell
+        run: ./scripts/msix/build-msix.ps1 -Store -SkipBuild -OutDir dist-msix-store
+
+      - name: Install the Store package and check it works
+        shell: powershell
+        run: |
+          $identity = Get-Content packaging/msix/store-identity.json -Raw | ConvertFrom-Json
+          $msix = Get-ChildItem -Path dist-msix-store -Filter '*.msix' | Select-Object -First 1
+          $copy = Join-Path $env:RUNNER_TEMP 'store-signed-for-test.msix'
+          Copy-Item -LiteralPath $msix.FullName -Destination $copy
+          ./scripts/msix/test-msix-install.ps1 -Msix $copy -Publisher $identity.publisher -IdentityName $identity.identityName
+
+      - name: Upload the Store package (unsigned)
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: claudally-msix-store-upload
+          path: dist-msix-store/*.msix
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Upload the package
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: claudally-msix
+          path: dist-msix/*.msix
+          if-no-files-found: warn
+          retention-days: 7

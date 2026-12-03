@@ -16,7 +16,7 @@
 
 # --- Endpoint -------------------------------------------------------------------------------------
 
-function Get-TrayEnvPath { return (Join-Path $InstallDir '.env') }
+function Get-TrayEnvPath { return (Join-Path $StateDir '.env') }
 
 # Is this host name this computer? Anything else means Tally runs somewhere we cannot see its
 # process, start it, close it or draw around its window.

@@ -54,6 +54,10 @@ if (-not (Test-Path -LiteralPath $bundledNode)) {
 }
 
 $cliArgs = @($cli, 'show', '--install-root', $InstallDir, '--node', $bundledNode)
+# Microsoft Store (MSIX) install (#53): show the launcher command, not a path inside the package.
+if ($env:CLAUDALLY_PACKAGED -eq '1') {
+    $cliArgs += @('--launch-command', (Join-Path $env:LOCALAPPDATA 'Microsoft\WindowsApps\claudally-mcp.exe'))
+}
 if ($Json) { $cliArgs += '--json' }
 
 $raw = & $bundledNode @cliArgs 2>&1

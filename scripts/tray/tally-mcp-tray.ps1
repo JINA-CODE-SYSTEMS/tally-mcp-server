@@ -62,6 +62,91 @@ if (-not $InstallDir -or -not $InstallDir.Trim()) {
     $InstallDir = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $PSCommandPath))
 }
 
+# ---------------------------------------------------------------------------
+# Microsoft Store (MSIX) install (#53). The package folder is read-only and its path changes with
+# every update, so two things differ from the classic installer, and both are decided here once:
+#   $StateDir            where .env and logs live. The install folder for the classic installer;
+#                        the per-user folder the package's launcher names for a Store install.
+#   $Script:OwnEntryNeedle  the text that marks an AI app's config entry as ours. The install path
+#                        for the classic installer; the claudally-mcp.exe alias for a Store install,
+#                        whose entry names that launcher and no path inside the package.
+# A Store install also has no service, no scheduled tasks, no installer to re-run and no update
+# check of its own (the Store updates it), so the menu items for those are hidden further down.
+# ---------------------------------------------------------------------------
+$Script:Packaged = ($env:CLAUDALLY_PACKAGED -eq '1')
+$StateDir = $InstallDir
+if ($env:CLAUDALLY_STATE_DIR -and [System.IO.Path]::IsPathRooted($env:CLAUDALLY_STATE_DIR)) {
+    $StateDir = $env:CLAUDALLY_STATE_DIR.TrimEnd('\')
+}
+$Script:OwnEntryNeedle = $InstallDir
+if ($Script:Packaged) {
+    $Script:OwnEntryNeedle = Join-Path $env:LOCALAPPDATA 'Microsoft\WindowsApps\claudally-mcp.exe'
+    # First run. There is no installer wizard to write the settings file, so write the local-mode
+    # defaults the wizard would have. Never overwrites: after the first run this file is the user's.
+    try {
+        $firstRunEnv = Join-Path $StateDir '.env'
+        if (-not (Test-Path -LiteralPath $firstRunEnv)) {
+            New-Item -ItemType Directory -Force -Path $StateDir | Out-Null
+            $firstRunLines = @(
+                '# Written on first run of the Microsoft Store build of Claudally. Edit from the tray menu.',
+                'DEPLOYMENT_MODE=local',
+                'TALLY_HOST=127.0.0.1',
+                'TALLY_PORT=9000',
+                'ENABLE_GUI_CONTROL=true',
+                'READONLY_MODE=false',
+                'UPDATE_CHECK=false'
+            )
+            [System.IO.File]::WriteAllText($firstRunEnv, (($firstRunLines -join "`r`n") + "`r`n"), (New-Object System.Text.UTF8Encoding($false)))
+        }
+    } catch { }
+    # Where Tally lives. The installer's wizard asks; here it is worked out, on every start until it
+    # is found (Tally may be installed or opened after Claudally). Only ADDS keys that are missing:
+    # a value already in the file, typed by the person or found earlier, is never changed.
+    try {
+        $envText = [System.IO.File]::ReadAllText($firstRunEnv)
+        $has = { param($k) $envText -match "(?m)^\s*$k\s*=\s*\S" }
+        if (-not ((& $has 'TALLY_EXE_PATH') -and (& $has 'TALLY_DATA_PATH') -and (& $has 'TALLY_INI_PATH'))) {
+            $tallyExe = $null
+            # A running Tally is the best evidence of which copy this person uses.
+            try { $tallyExe = @(Get-Process -Name 'tally' -ErrorAction SilentlyContinue | ForEach-Object { $_.Path } | Where-Object { $_ })[0] } catch { }
+            if (-not $tallyExe) {
+                foreach ($c in @((Join-Path $env:ProgramFiles 'TallyPrimeEditLog\tally.exe'), (Join-Path $env:ProgramFiles 'TallyPrime\tally.exe'))) {
+                    if (Test-Path -LiteralPath $c) { $tallyExe = $c; break }
+                }
+            }
+            $tallyIni = $null; $tallyData = $null
+            if ($tallyExe) {
+                $c = Join-Path (Split-Path -Parent $tallyExe) 'tally.ini'
+                if (Test-Path -LiteralPath $c) {
+                    $tallyIni = $c
+                    # tally.ini names the data folder Tally itself uses: "Data = C:\...".
+                    foreach ($line in [System.IO.File]::ReadAllLines($c)) {
+                        if ($line -match '^\s*Data\s*=\s*(.+?)\s*$') {
+                            $d = $Matches[1].Trim('"')
+                            if ([System.IO.Path]::IsPathRooted($d) -and (Test-Path -LiteralPath $d)) { $tallyData = $d.TrimEnd('\') }
+                            break
+                        }
+                    }
+                }
+            }
+            if (-not $tallyData) {
+                foreach ($c in @((Join-Path $env:PUBLIC 'TallyPrimeEditLog\data'), (Join-Path $env:PUBLIC 'TallyPrime\data'))) {
+                    if (Test-Path -LiteralPath $c) { $tallyData = $c; break }
+                }
+            }
+            $found = @()
+            # Values are double-quoted, backslashes as they are: the form the installer writes.
+            foreach ($pair in @(@('TALLY_EXE_PATH', $tallyExe), @('TALLY_DATA_PATH', $tallyData), @('TALLY_INI_PATH', $tallyIni))) {
+                if ($pair[1] -and -not (& $has $pair[0]) -and $pair[1].IndexOfAny([char[]]@(34, 13, 10)) -lt 0) { $found += ('{0}="{1}"' -f $pair[0], $pair[1]) }
+            }
+            if ($found.Count -gt 0) {
+                $sep = if ($envText.EndsWith("`n") -or $envText -eq '') { '' } else { "`r`n" }
+                [System.IO.File]::AppendAllText($firstRunEnv, ($sep + ($found -join "`r`n") + "`r`n"), (New-Object System.Text.UTF8Encoding($false)))
+            }
+        }
+    } catch { }
+}
+
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 
@@ -468,7 +553,10 @@ function Get-InstalledVersion {
 function Test-UpdateCheckEnabled {
     # Opt-OUT. Default on, because the alternative is the position this replaces: an install base
     # that can only be reached by email.
-    try { return ((Read-EnvValue -EnvPath (Join-Path $InstallDir '.env') -Key 'UPDATE_CHECK') -ne 'false') }
+    # The Microsoft Store updates a Store install; pointing its users at the installer download
+    # would give them a second, unmanaged copy.
+    if ($Script:Packaged) { return $false }
+    try { return ((Read-EnvValue -EnvPath (Join-Path $StateDir '.env') -Key 'UPDATE_CHECK') -ne 'false') }
     catch { return $true }
 }
 
@@ -602,12 +690,12 @@ function Invoke-StatusPoll {
     # Mode first: every judgement below depends on it. An install predating the key reads as
     # 'remote', which is what it is.
     try {
-        $mode = Read-EnvValue (Join-Path $InstallDir '.env') 'DEPLOYMENT_MODE'
+        $mode = Read-EnvValue (Join-Path $StateDir '.env') 'DEPLOYMENT_MODE'
         if ($mode -eq 'local') { $State.DeploymentMode = 'local' } else { $State.DeploymentMode = 'remote' }
     } catch { $State.DeploymentMode = 'remote' }
     if ($State.DeploymentMode -eq 'local') {
-        $State.ClientConfigured = Test-ClientConfigured $InstallDir
-        $State.ClaudeLoad = Get-ClaudeLoadState $InstallDir
+        $State.ClientConfigured = Test-ClientConfigured $Script:OwnEntryNeedle
+        $State.ClaudeLoad = Get-ClaudeLoadState $Script:OwnEntryNeedle
     } else {
         $State.ClientConfigured = $null
         $State.ClaudeLoad = $null
@@ -622,7 +710,7 @@ function Invoke-StatusPoll {
         $State.TallyIsRemote = $ep.IsRemote
     } catch { $State.TallyHost = '127.0.0.1'; $State.TallyPort = 9000; $State.TallyIsRemote = $false }
     try {
-        $coord = Read-EnvValue -EnvPath (Join-Path $InstallDir '.env') -Key 'TALLY_DATA_PATH'
+        $coord = Read-EnvValue -EnvPath (Join-Path $StateDir '.env') -Key 'TALLY_DATA_PATH'
         if (-not $coord) { $coord = 'C:\Users\Public\TallyPrimeEditLog\data' }
         $State.CoordDir = $coord
     } catch { $State.CoordDir = 'C:\Users\Public\TallyPrimeEditLog\data' }
@@ -686,7 +774,7 @@ function Invoke-StatusPoll {
     # and there's nothing to probe externally. Probe the local OAuth metadata endpoint instead so
     # at least one signal of "the HTTP listener is up" reaches the tray.
     try {
-        $envFile = Join-Path $InstallDir '.env'
+        $envFile = Join-Path $StateDir '.env'
         $domain = Read-EnvValue -EnvPath $envFile -Key 'MCP_DOMAIN'
         if ($domain) {
             $base = $domain
@@ -706,7 +794,7 @@ function Invoke-StatusPoll {
     # registry. Used by the "Reload last company" menu item. Silently empty if
     # the registry file is missing, malformed, or no entries have ever been tested.
     try {
-        $envFile = Join-Path $InstallDir '.env'
+        $envFile = Join-Path $StateDir '.env'
         $dataPath = Read-EnvValue -EnvPath $envFile -Key 'TALLY_DATA_PATH'
         if (-not $dataPath) { $dataPath = 'C:\Users\Public\TallyPrimeEditLog\data' }
         $regPath = Join-Path $dataPath '.tally-mcp-companies.json'
@@ -811,7 +899,8 @@ function Get-OverallStatus {
     # itself is started on demand by the client and is SUPPOSED to be absent the rest of the time.
     if ($State.DeploymentMode -eq 'local') {
         if ($State.ClientConfigured -eq $false) { return 'yellow' }
-        if ($agentOk) { return 'green' }
+        # A Store install has no agent task: the server drives Tally's screen itself, in this session.
+        if ($agentOk -or $Script:Packaged) { return 'green' }
         return 'yellow'
     }
 
@@ -1003,7 +1092,7 @@ $miCheckUpdates.Add_Click({ try { Start-UpdateCheck -Manual } catch { } })
 # Action items
 $miOpenLogs = $menu.Items.Add('Open logs folder')
 $miOpenLogs.Add_Click({
-    $logsDir = Join-Path $InstallDir 'logs'
+    $logsDir = Join-Path $StateDir 'logs'
     if (Test-Path -LiteralPath $logsDir) {
         Start-Process -FilePath 'explorer.exe' -ArgumentList $logsDir
     } else {
@@ -1015,7 +1104,7 @@ $miOpenLogs.Add_Click({
 # scenarios where you need to email someone the file, or hand-edit a stray entry.
 $miOpenRegistry = $menu.Items.Add('Open registry file')
 $miOpenRegistry.Add_Click({
-    $envFile = Join-Path $InstallDir '.env'
+    $envFile = Join-Path $StateDir '.env'
     $dataPath = Read-EnvValue -EnvPath $envFile -Key 'TALLY_DATA_PATH'
     if (-not $dataPath) { $dataPath = 'C:\Users\Public\TallyPrimeEditLog\data' }
     $regPath = Join-Path $dataPath '.tally-mcp-companies.json'
@@ -1127,10 +1216,10 @@ $miRestartAgent.Add_Click({
 # time. Enabling warns (arbitrary keystroke injection + screenshots) and restarts the service so the
 # server re-reads .env. Since #23 the server loads .env by absolute path, so a plain restart applies it.
 $miGuiControl = $menu.Items.Add('Allow the AI assistant to control Tally (advanced)')
-$miGuiControl.Checked = ((Read-EnvValue -EnvPath (Join-Path $InstallDir '.env') -Key 'ENABLE_GUI_CONTROL') -eq 'true')
+$miGuiControl.Checked = ((Read-EnvValue -EnvPath (Join-Path $StateDir '.env') -Key 'ENABLE_GUI_CONTROL') -eq 'true')
 $miGuiControl.Add_Click({
     try {
-        $envFile = Join-Path $InstallDir '.env'
+        $envFile = Join-Path $StateDir '.env'
         $cur = Read-EnvValue -EnvPath $envFile -Key 'ENABLE_GUI_CONTROL'
         $newVal = if ($cur -eq 'true') { 'false' } else { 'true' }
         if ($newVal -eq 'true') {
@@ -1156,10 +1245,10 @@ Start-Service -Name '$ServiceName' -ErrorAction Stop
 # starts - so in remote mode the service is restarted (after a confirmation that says so), and in
 # local mode, where each AI app starts its own server, the user is told to restart the AI app.
 $miShowAfterPost = $menu.Items.Add('Show each posted voucher in Tally')
-$miShowAfterPost.Checked = ((Read-EnvValue -EnvPath (Join-Path $InstallDir '.env') -Key 'SHOW_AFTER_POST') -eq 'true')
+$miShowAfterPost.Checked = ((Read-EnvValue -EnvPath (Join-Path $StateDir '.env') -Key 'SHOW_AFTER_POST') -eq 'true')
 $miShowAfterPost.Add_Click({
     try {
-        $envFile = Join-Path $InstallDir '.env'
+        $envFile = Join-Path $StateDir '.env'
         $cur = Read-EnvValue -EnvPath $envFile -Key 'SHOW_AFTER_POST'
         $newVal = if ($cur -eq 'true') { 'false' } else { 'true' }
         $isLocal = ($State.DeploymentMode -eq 'local')
@@ -1218,7 +1307,7 @@ $miReloadLast.Enabled = $false
 $miReloadLast.Add_Click({
     if (-not $State.LastLoadedAlias) { return }
     $alias = $State.LastLoadedAlias
-    $envFile = Join-Path $InstallDir '.env'
+    $envFile = Join-Path $StateDir '.env'
     $dataPath = Read-EnvValue -EnvPath $envFile -Key 'TALLY_DATA_PATH'
     if (-not $dataPath) { $dataPath = 'C:\Users\Public\TallyPrimeEditLog\data' }
     $regPath = Join-Path $dataPath '.tally-mcp-companies.json'
@@ -1263,7 +1352,7 @@ $miManageCompanies.Add_Click({
     }
     # Resolve registry + DPAPI helper paths from InstallDir. Falls back to the install-time
     # default if TALLY_DATA_PATH is unset; the dialog itself handles a missing file gracefully.
-    $envFile = Join-Path $InstallDir '.env'
+    $envFile = Join-Path $StateDir '.env'
     $dataPath = Read-EnvValue -EnvPath $envFile -Key 'TALLY_DATA_PATH'
     if (-not $dataPath) { $dataPath = 'C:\Users\Public\TallyPrimeEditLog\data' }
     $registryPath = Join-Path $dataPath '.tally-mcp-companies.json'
@@ -1334,6 +1423,13 @@ $miReconfigure.Add_Click({
 })
 
 [void]$menu.Items.Add('-')
+
+# Store install: nothing to restart, re-run or update by hand (see the note at the top).
+if ($Script:Packaged) {
+    foreach ($mi in @($miServiceState, $miAgentState, $miUrlState, $miCheckUpdates, $miRestartService, $miStopService, $miRestartAgent, $miReconfigure)) {
+        if ($mi) { $mi.Visible = $false }
+    }
+}
 
 $miQuit = $menu.Items.Add('Quit (hide tray)')
 $miQuit.Add_Click({
@@ -1521,6 +1617,25 @@ function Show-Dashboard {
         $header.Controls.Add($pic)
     }
 
+    # The window's own icon: what the title bar and the taskbar show. Without it the taskbar shows
+    # PowerShell's icon, because PowerShell is the program hosting this window. A separate taskbar
+    # identity also stops Windows grouping it with the person's own PowerShell windows.
+    try {
+        if (-not ('ClaudallyTaskbar.Shell' -as [type])) {
+            Add-Type -Namespace ClaudallyTaskbar -Name Shell -MemberDefinition '[DllImport("shell32.dll", CharSet = CharSet.Unicode)] public static extern int SetCurrentProcessExplicitAppUserModelID(string id);'
+        }
+        [void][ClaudallyTaskbar.Shell]::SetCurrentProcessExplicitAppUserModelID('JinaCodeSystems.Claudally')
+    } catch { }
+    try {
+        $icoPath = Join-Path $InstallDir 'assets\tally-mcp.ico'
+        if (Test-Path -LiteralPath $icoPath) {
+            $form.Icon = New-Object System.Drawing.Icon $icoPath
+        } elseif (Test-Path -LiteralPath $logoPath) {
+            $iconBmp = New-Object System.Drawing.Bitmap ([System.Drawing.Image]::FromFile($logoPath)), 48, 48
+            $form.Icon = [System.Drawing.Icon]::FromHandle($iconBmp.GetHicon())
+        }
+    } catch { }
+
     $lblProduct = New-Object System.Windows.Forms.Label
     $lblProduct.Text      = 'Claudally'
     $lblProduct.Font      = New-Object System.Drawing.Font 'Segoe UI Semibold', 18
@@ -1567,7 +1682,11 @@ function Show-Dashboard {
 
     $labels = @{}
     $rowY = 42
-    foreach ($name in @('Service','Agent','Tally','PublicUrl')) {
+    # A Store install has no GUI agent task (the server works Tally's screen itself), so that row
+    # would only ever say "Not registered" in red. Leave it out there.
+    $statusRows = @('Service','Agent','Tally','PublicUrl')
+    if ($Script:Packaged) { $statusRows = @('Service','Tally','PublicUrl') }
+    foreach ($name in $statusRows) {
         $caption = New-Object System.Windows.Forms.Label
         $caption.Text      = switch ($name) {
             'Service'   { if ($State.DeploymentMode -eq 'local') { 'Mode' } else { 'Service' } }
@@ -1651,14 +1770,17 @@ function Show-Dashboard {
         $btnSpecs += @{ Text = 'Restart service'; Kind = 'primary'; Click = { $miRestartService.PerformClick() } }
     }
     $btnSpecs += @{ Text = 'Connect your AI assistant to Tally'; Kind = $(if ($isLocal) { 'primary' } else { 'secondary' }); Click = { $miConnectClaude.PerformClick() } }
-    $btnSpecs += @{ Text = 'Restart GUI agent';   Kind = 'secondary'; Click = { $miRestartAgent.PerformClick() } }
+    # Store install: no agent task to restart, no installer to re-run, and the Store does the updating.
+    if (-not $Script:Packaged) { $btnSpecs += @{ Text = 'Restart GUI agent';   Kind = 'secondary'; Click = { $miRestartAgent.PerformClick() } } }
     # Called directly rather than through PerformClick: these menu items are hidden while Tally is on
     # another computer, and a hidden ToolStripMenuItem ignores PerformClick.
     $btnSpecs += @{ Text = 'Start Tally';         Kind = 'secondary'; Click = { try { Start-TallyFromTray } catch { } } }
     $btnSpecs += @{ Text = 'Manage Companies...'; Kind = 'secondary'; Click = { $miManageCompanies.PerformClick() } }
     $btnSpecs += @{ Text = 'Open logs';           Kind = 'secondary'; Click = { $miOpenLogs.PerformClick() } }
-    $btnSpecs += @{ Text = 'Reconfigure...';      Kind = 'secondary'; Click = { $miReconfigure.PerformClick() } }
-    $btnSpecs += @{ Text = 'Check for updates';   Kind = 'secondary'; Click = { $miCheckUpdates.PerformClick() } }
+    if (-not $Script:Packaged) {
+        $btnSpecs += @{ Text = 'Reconfigure...';      Kind = 'secondary'; Click = { $miReconfigure.PerformClick() } }
+        $btnSpecs += @{ Text = 'Check for updates';   Kind = 'secondary'; Click = { $miCheckUpdates.PerformClick() } }
+    }
     $btnSpecs += @{ Text = 'Assistant GUI control...'; Kind = 'secondary'; Click = { $miGuiControl.PerformClick() } }
     $btnSpecs += @{ Text = 'Show posted vouchers...'; Kind = 'secondary'; Click = { $miShowAfterPost.PerformClick() } }
     $btnSpecs += @{ Text = 'Tally on another PC...'; Kind = 'secondary'; Click = { try { Show-RemoteTallyDialog } catch { } } }
@@ -1804,8 +1926,9 @@ function Update-DashboardUi {
         Set-StatusRow $script:DashboardLabels['Service'] 'Not installed' '' 'gray'
     }
 
-    # GUI agent
-    if ($State.AgentTask) {
+    # GUI agent (no such row on a Store install)
+    if (-not $script:DashboardLabels.ContainsKey('Agent')) {
+    } elseif ($State.AgentTask) {
         if ($State.AgentProcess) {
             $ah = if ($State.AgentTask.State -eq 'Running') { 'green' } else { 'amber' }
             Set-StatusRow $script:DashboardLabels['Agent'] "$($State.AgentTask.State)" "PID $($State.AgentProcess.ProcessId)" $ah
@@ -1881,7 +2004,7 @@ function Update-AiAppsCard {
     if (-not $Force -and ((Get-Date) - $script:AiAppsRefreshAt).TotalSeconds -lt 15) { return }
     $script:AiAppsRefreshAt = Get-Date
 
-    $rows = @(Get-AiAppRows -InstallRoot $InstallDir)
+    $rows = @(Get-AiAppRows -InstallRoot $Script:OwnEntryNeedle)
     $sig = (@($rows | ForEach-Object { "$($_.Key)|$($_.Text)|$($_.Action)" }) -join ';')
     if ($sig -eq $script:AiAppsSignature -and $panel.Controls.Count -gt 0) { return }
     $script:AiAppsSignature = $sig

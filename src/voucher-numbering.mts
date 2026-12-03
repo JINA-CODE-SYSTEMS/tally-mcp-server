@@ -17,6 +17,7 @@
 // read would be turned off by the first person it annoyed.
 
 import { escapeXml, decodeXmlEntities, xmlName } from './voucher.mjs';
+import { localDateOnly } from './tool-json.mjs';
 
 /** The values Tally shows for a voucher type's "Method of Voucher Numbering". */
 export const NUMBERING_METHODS = ['Automatic', 'Automatic (Manual Override)', 'Manual', 'Multi-user Auto', 'None'] as const;
@@ -178,7 +179,7 @@ export function normalizeVoucherNumber(n: string | undefined | null): string {
 export function describeExistingNumber(voucherType: string, voucherNumber: string, existing: any[]): string {
   const list = existing.slice(0, 10).map((e: any) => {
     const parts = [`master_id ${e.master_id}`, `#${e.voucher_number}`];
-    if (e.date) parts.push(String(e.date instanceof Date ? e.date.toISOString().slice(0, 10) : e.date));
+    if (e.date) parts.push(String(e.date instanceof Date ? (localDateOnly(e.date) ?? e.date.toISOString().slice(0, 10)) : e.date));
     if (e.amount != null && e.amount !== '') parts.push(`amount ${e.amount}`);
     if (String(e.is_cancelled ?? '').toLowerCase() === 'yes') parts.push('cancelled');
     return parts.join(', ');

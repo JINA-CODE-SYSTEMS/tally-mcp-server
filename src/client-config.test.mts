@@ -9,7 +9,8 @@ import {
   CLIENT_TARGETS, targetById, localLaunchSpec, parseClientConfig, serializeClientConfig,
   statusOfEntry, entryIdentity, mergeEntry, applyEntryToText, removeEntryFromText, parseCliArgs,
   applyToFile, removeFromFile, backupConfigFile,
-  stripJsonComments, stripTrailingCommas, type EditOutcome, type ClientTarget, entryPointsInside, envForAppdata, appFolderCandidates } from './client-config.mjs';
+  stripJsonComments, stripTrailingCommas, type EditOutcome, type ClientTarget, entryPointsInside, envForAppdata, appFolderCandidates,
+  PACKAGED_LAUNCHER, packagedLaunchSpec, appDataHolds } from './client-config.mjs';
 
 // --- #172 B1: the client-config merge engine ---
 //
@@ -1191,3 +1192,119 @@ for (const { id, configRel, appRel } of [
     }
   });
 }
+
+// ── Microsoft Store (MSIX) install (#53) ──────────────────────────────────────────────────────────
+
+const STORE_LAUNCHER = 'C:\\Users\\asha\\AppData\\Local\\Microsoft\\WindowsApps\\claudally-mcp.exe';
+
+test('packagedLaunchSpec: the launcher alias and no arguments, so no versioned path is ever written', () => {
+  assert.deepEqual(packagedLaunchSpec(STORE_LAUNCHER), { command: STORE_LAUNCHER, args: [] });
+  assert.equal(PACKAGED_LAUNCHER, 'claudally-mcp.exe');
+});
+
+test('entryIdentity: the Store launcher and the classic node entry are the same server', () => {
+  const classic = { command: NODE, args: [INSTALL + '\\dist\\index.mjs'] };
+  const store = { command: STORE_LAUNCHER, args: [] };
+  assert.deepEqual(entryIdentity(store), entryIdentity(classic));
+  assert.deepEqual(entryIdentity({ command: 'CLAUDALLY-MCP.EXE' }), entryIdentity(classic), 'case and a bare name do not matter');
+  // Somebody else's launcher under our key is still a stranger.
+  assert.notDeepEqual(entryIdentity({ command: 'C:\\Tools\\other-mcp.exe', args: [] }), entryIdentity(classic));
+});
+
+test('statusOfEntry: moving between the classic installer and the Store build updates our entry, either way', () => {
+  const classic = CD.buildEntry(localLaunchSpec(INSTALL, NODE, path.win32));
+  const store = CD.buildEntry(packagedLaunchSpec(STORE_LAUNCHER));
+  const toStore = statusOfEntry({ [CD.serversKey]: { [CD.serverName]: classic } }, CD, store);
+  assert.equal(toStore.state, 'ours');
+  assert.equal(toStore.current, false);
+  assert.equal(toStore.merged.command, STORE_LAUNCHER);
+  assert.deepEqual(toStore.merged.args, []);
+  const toClassic = statusOfEntry({ [CD.serversKey]: { [CD.serverName]: store } }, CD, classic);
+  assert.equal(toClassic.state, 'ours');
+  assert.equal(toClassic.merged.command, NODE);
+});
+
+test('appDataHolds: Roaming and Local, case-insensitively on Windows, and nothing else', () => {
+  const env = { APPDATA: 'C:\\Users\\asha\\AppData\\Roaming', LOCALAPPDATA: 'C:\\Users\\asha\\AppData\\Local' };
+  const w = path.win32;
+  assert.equal(appDataHolds('C:\\Users\\asha\\AppData\\Roaming\\Claude\\claude_desktop_config.json', env, w), true);
+  assert.equal(appDataHolds('c:\\users\\ASHA\\appdata\\local\\Claude-Data\\claude_x\\claude_desktop_config.json', env, w), true);
+  assert.equal(appDataHolds('C:\\Users\\asha\\.cursor\\mcp.json', env, w), false);
+  assert.equal(appDataHolds('C:\\Users\\asha\\AppData\\RoamingX\\a.json', env, w), false, 'a sibling folder sharing the prefix is not inside');
+  assert.equal(appDataHolds('C:\\Users\\asha\\AppData\\Roaming\\Claude\\a.json', {}, w), false, 'no AppData known: not claimed');
+});
+
+test('CLI --launch-command: writes the launcher entry, and takes over an entry the classic installer wrote', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'tally-store-'));
+  const programFiles = fs.mkdtempSync(path.join(os.tmpdir(), 'tally-store-pf-'));
+  const base = ['--target', 'cursor', '--home', home, '--program-files', programFiles, '--json'];
+  const run = (args: string[]) => {
+    const r = spawnSync(process.execPath, [CLI, ...args, ...base], { encoding: 'utf-8' });
+    return { code: r.status, result: JSON.parse(r.stdout).results[0] };
+  };
+  const file = path.join(home, '.cursor', 'mcp.json');
+  try {
+    fs.mkdirSync(path.join(home, '.cursor'));
+    assert.equal(parseCliArgs(['apply', '--launch-command', STORE_LAUNCHER]).launchCommand, STORE_LAUNCHER);
+
+    // The classic installer was here first.
+    assert.equal(run(['apply', '--install-root', INSTALL, '--node', NODE]).result.wrote, true);
+    assert.equal(JSON.parse(fs.readFileSync(file, 'utf-8')).mcpServers['tally-prime'].command, NODE);
+
+    // The Store build connects: same key, now the launcher, no arguments.
+    const applied = run(['apply', '--launch-command', STORE_LAUNCHER]);
+    assert.equal(applied.code, 0);
+    assert.equal(applied.result.wrote, true);
+    const entry = JSON.parse(fs.readFileSync(file, 'utf-8')).mcpServers['tally-prime'];
+    assert.equal(entry.command, STORE_LAUNCHER);
+    assert.deepEqual(entry.args, []);
+
+    // And is a no-op the second time.
+    assert.equal(run(['apply', '--launch-command', STORE_LAUNCHER]).result.wrote, false);
+
+    // The person goes back to the installer: it must take the entry back, not leave a dead launcher.
+    const back = run(['apply', '--install-root', INSTALL, '--node', NODE]);
+    assert.equal(back.code, 0);
+    assert.equal(back.result.state, 'ours');
+    assert.equal(back.result.wrote, true);
+    assert.equal(JSON.parse(fs.readFileSync(file, 'utf-8')).mcpServers['tally-prime'].command, NODE);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(programFiles, { recursive: true, force: true });
+  }
+});
+
+// Claude Desktop's config is under AppData only on Windows, so this runs in the Windows test job.
+test('CLI --launch-command: never creates a config folder under AppData, and says to open the app first', { skip: process.platform !== 'win32' }, () => {
+  const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'tally-store-profile-'));
+  const appdata = path.join(profile, 'AppData', 'Roaming');
+  fs.mkdirSync(appdata, { recursive: true });
+  const run = (command: string) => {
+    const r = spawnSync(process.execPath, [CLI, command, '--target', 'claude-desktop', '--appdata', appdata, '--launch-command', STORE_LAUNCHER, '--json'], { encoding: 'utf-8' });
+    return { code: r.status, results: JSON.parse(r.stdout).results as any[] };
+  };
+  const claudeDir = path.join(appdata, 'Claude');
+  try {
+    // Claude Desktop has never run for this profile: no settings folder. A Store install must not make one.
+    for (const command of ['status', 'apply']) {
+      const r = run(command);
+      const row = r.results.find(x => x.file && x.file.startsWith(claudeDir));
+      if (row) {
+        assert.equal(row.needsFirstRun, true, command);
+        assert.equal(row.wrote, false, command);
+        assert.match(row.skipped, /Open Claude Desktop once/);
+      }
+      assert.equal(fs.existsSync(claudeDir), false, `${command} must not create ${claudeDir}`);
+    }
+    // Once the app has made its folder, the entry goes in.
+    fs.mkdirSync(claudeDir);
+    const applied = run('apply');
+    const row = applied.results.find(x => x.file && x.file.startsWith(claudeDir));
+    assert.equal(row.wrote, true);
+    const entry = JSON.parse(fs.readFileSync(path.join(claudeDir, 'claude_desktop_config.json'), 'utf-8')).mcpServers[CD.serverName];
+    assert.equal(entry.command, STORE_LAUNCHER);
+    assert.deepEqual(entry.args, []);
+  } finally {
+    fs.rmSync(profile, { recursive: true, force: true });
+  }
+});
