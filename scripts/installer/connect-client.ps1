@@ -87,6 +87,13 @@ if (-not (Test-Path -LiteralPath $bundledNode)) {
     Write-Host "[warn] bundled Node not found; falling back to $bundledNode (expected on a from-source install)"
 }
 
+# Microsoft Store (MSIX) install (#53). Windows refuses to start a program that sits inside a Store
+# package from a process outside the package ("Access is denied"), and this script is usually run
+# from a PowerShell window that is outside it. So node is reached through the claudally-mcp.exe
+# launcher: Windows starts that inside the package wherever it is called from.
+$packaged = ($env:CLAUDALLY_PACKAGED -eq '1') -or ($InstallDir -match '\\WindowsApps\\')
+$storeLauncher = Join-Path $env:LOCALAPPDATA 'Microsoft\WindowsApps\claudally-mcp.exe'
+
 $command = 'apply'
 if ($Remove) { $command = 'remove' }
 
@@ -95,8 +102,8 @@ $cliArgs = @($cli, $command, '--target', $Target, '--install-root', $InstallDir,
 # through an alias whose path never changes, because the package's own path changes with every
 # update. The engine then also refuses to create a config folder under AppData (Windows would give
 # the package a private copy no other app sees) and reports "open the app once first" instead.
-if ($env:CLAUDALLY_PACKAGED -eq '1') {
-    $cliArgs += @('--launch-command', (Join-Path $env:LOCALAPPDATA 'Microsoft\WindowsApps\claudally-mcp.exe'))
+if ($packaged) {
+    $cliArgs += @('--launch-command', $storeLauncher)
 }
 if ($Workspace) { $cliArgs += @('--workspace', $Workspace) }
 
@@ -105,7 +112,13 @@ if ($Workspace) { $cliArgs += @('--workspace', $Workspace) }
 # wrapped: an installer that quietly destroys someone's annotated config is exactly the behaviour
 # #172 says is not acceptable for the file-merging path. The refusal is reported below with the
 # manual remedy instead.
-$raw = & $bundledNode @cliArgs 2>&1
+if ($packaged) {
+    # $cliArgs[0] is the script path, which the launcher supplies itself.
+    $launcherArgs = @('--client-config') + $cliArgs[1..($cliArgs.Count - 1)]
+    $raw = & $storeLauncher @launcherArgs 2>&1
+} else {
+    $raw = & $bundledNode @cliArgs 2>&1
+}
 $exit = $LASTEXITCODE
 $rawText = ($raw | Out-String).Trim()
 
