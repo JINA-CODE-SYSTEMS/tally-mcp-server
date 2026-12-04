@@ -176,6 +176,39 @@ try {
 
     $kill = Invoke-McpCheck @($alias, '--kill-test')
     Assert-That ([bool]$kill.killTest.passed) "killing the launcher stops node (children: $($kill.killTest.childPids -join ','); still alive: $($kill.killTest.stillAlive -join ','))"
+
+    # The connect step, run the way the tray runs it on a real Store install: from an ordinary
+    # PowerShell that is NOT inside the package. Windows refuses to start node.exe from the package
+    # folder there ("Access is denied"), which broke "Connect your AI assistant" in the first Store
+    # release. The scripts must reach node through the launcher instead.
+    $directSaid = 'started'
+    try { & (Join-Path $pkg.InstallLocation 'node-portable\node.exe') --version | Out-Null } catch { $directSaid = "$($_.Exception.Message)" }
+    Write-Host "  (for the record) node started straight from the package folder, from outside the package: $directSaid"
+    $claudeDir = Join-Path $env:APPDATA 'Claude'
+    $claudeDirWasThere = Test-Path -LiteralPath $claudeDir
+    $claudeConfig = Join-Path $claudeDir 'claude_desktop_config.json'
+    $claudeConfigBackup = $null
+    if (Test-Path -LiteralPath $claudeConfig) { $claudeConfigBackup = [System.IO.File]::ReadAllText($claudeConfig) }
+    New-Item -ItemType Directory -Path $claudeDir -Force | Out-Null
+    [System.IO.File]::WriteAllText($claudeConfig, '{}', $Utf8NoBom)
+    try {
+        $connectScript = Join-Path $pkg.InstallLocation 'scripts\installer\connect-client.ps1'
+        $connect = Invoke-Native { powershell.exe -NoProfile -ExecutionPolicy Bypass -File $connectScript -InstallDir $pkg.InstallLocation -Target claude-desktop }
+        Write-Host ($connect.Output -split "`n" | Select-Object -Last 6 | ForEach-Object { "    $_" } | Out-String).TrimEnd()
+        $entry = $null
+        try { $entry = ([System.IO.File]::ReadAllText($claudeConfig) | ConvertFrom-Json).mcpServers.'Tally Prime' } catch { }
+        Assert-That ($connect.Output -notmatch 'Access is denied') 'the connect step is not refused by Windows'
+        Assert-That ([bool]$entry) "the connect step wrote Claude's 'Tally Prime' entry from outside the package"
+        Assert-That ($entry -and "$($entry.command)" -like '*\WindowsApps\claudally-mcp.exe') "the entry names the launcher ($($entry.command))"
+
+        $detailsScript = Join-Path $pkg.InstallLocation 'scripts\installer\connection-details.ps1'
+        $details = Invoke-Native { powershell.exe -NoProfile -ExecutionPolicy Bypass -File $detailsScript -InstallDir $pkg.InstallLocation -Json }
+        Assert-That ($details.ExitCode -eq 0 -and $details.Output -match 'claudally-mcp\.exe') 'connection details can be read from outside the package'
+    } finally {
+        if ($null -ne $claudeConfigBackup) { [System.IO.File]::WriteAllText($claudeConfig, $claudeConfigBackup, $Utf8NoBom) }
+        elseif ($claudeDirWasThere) { Remove-Item -LiteralPath $claudeConfig -Force -ErrorAction SilentlyContinue }
+        else { Remove-Item -LiteralPath $claudeDir -Recurse -Force -ErrorAction SilentlyContinue }
+    }
 } finally {
     Get-AppxPackage -Name $IdentityName | Remove-AppxPackage -ErrorAction SilentlyContinue
     Get-ChildItem 'Cert:\LocalMachine\TrustedPeople' | Where-Object { $_.Thumbprint -eq $cert.Thumbprint } | Remove-Item -ErrorAction SilentlyContinue

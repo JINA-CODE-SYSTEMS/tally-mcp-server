@@ -1092,6 +1092,22 @@ $miCheckUpdates.Add_Click({ try { Start-UpdateCheck -Manual } catch { } })
 # Action items
 $miOpenLogs = $menu.Items.Add('Open logs folder')
 $miOpenLogs.Add_Click({
+    # Store install: there is no service, so no logs folder is ever written. What a person (or
+    # support) wants there is the settings folder. Windows keeps a Store app's AppData folder in a
+    # private place that File Explorer does not find under the usual name, so open that real place.
+    if ($Script:Packaged) {
+        $real = $StateDir
+        try {
+            $leaf = (Split-Path -Leaf $InstallDir) -split '_'
+            if ($leaf.Count -ge 2) {
+                $private = Join-Path $env:LOCALAPPDATA ("Packages\{0}_{1}\LocalCache\Local\Claudally" -f $leaf[0], $leaf[-1])
+                if (Test-Path -LiteralPath $private) { $real = $private }
+            }
+        } catch { }
+        if (Test-Path -LiteralPath $real) { Start-Process -FilePath 'explorer.exe' -ArgumentList "`"$real`"" }
+        else { [System.Windows.Forms.MessageBox]::Show("The settings folder was not found at $real", 'Claudally', 'OK', 'Warning') | Out-Null }
+        return
+    }
     $logsDir = Join-Path $StateDir 'logs'
     if (Test-Path -LiteralPath $logsDir) {
         Start-Process -FilePath 'explorer.exe' -ArgumentList $logsDir
@@ -1223,11 +1239,19 @@ $miGuiControl.Add_Click({
         $cur = Read-EnvValue -EnvPath $envFile -Key 'ENABLE_GUI_CONTROL'
         $newVal = if ($cur -eq 'true') { 'false' } else { 'true' }
         if ($newVal -eq 'true') {
-            $warn = "Enable assistant-driven GUI control?`n`nThis lets the AI assistant capture screenshots of the Tally window and send arbitrary keystrokes to it. Only enable on a machine you trust.`n`nThe service will restart to apply the change."
+            $warn = "Enable assistant-driven GUI control?`n`nThis lets the AI assistant capture screenshots of the Tally window and send arbitrary keystrokes to it. Only enable on a machine you trust."
+            if ($State.DeploymentMode -ne 'local') { $warn += "`n`nThe service will restart to apply the change." }
             if ([System.Windows.Forms.MessageBox]::Show($warn, 'TallyMCP', 'OKCancel', 'Warning') -ne 'OK') { return }
         }
         Set-EnvValue -EnvPath $envFile -Key 'ENABLE_GUI_CONTROL' -Value $newVal
         $this.Checked = ($newVal -eq 'true')
+        # Local mode (and every Store install) has no service to restart: asking Windows for
+        # administrator permission to start one that does not exist only fails out of sight.
+        if ($State.DeploymentMode -eq 'local') {
+            $what = if ($newVal -eq 'true') { 'Saved: your AI assistant may look at and control the Tally window.' } else { 'Saved: your AI assistant may no longer look at or control the Tally window.' }
+            Invoke-EnvChangeApply -What $what -AlreadyConfirmed
+            return
+        }
         # Same elevated restart as 'Restart service' (node-under-NSSM: taskkill + Start-Service).
         $cmd = @"
 taskkill /F /IM node.exe 2>`$null | Out-Null
@@ -1426,6 +1450,7 @@ $miReconfigure.Add_Click({
 
 # Store install: nothing to restart, re-run or update by hand (see the note at the top).
 if ($Script:Packaged) {
+    $miOpenLogs.Text = 'Open settings folder'
     foreach ($mi in @($miServiceState, $miAgentState, $miUrlState, $miCheckUpdates, $miRestartService, $miStopService, $miRestartAgent, $miReconfigure)) {
         if ($mi) { $mi.Visible = $false }
     }
@@ -1776,7 +1801,7 @@ function Show-Dashboard {
     # another computer, and a hidden ToolStripMenuItem ignores PerformClick.
     $btnSpecs += @{ Text = 'Start Tally';         Kind = 'secondary'; Click = { try { Start-TallyFromTray } catch { } } }
     $btnSpecs += @{ Text = 'Manage Companies...'; Kind = 'secondary'; Click = { $miManageCompanies.PerformClick() } }
-    $btnSpecs += @{ Text = 'Open logs';           Kind = 'secondary'; Click = { $miOpenLogs.PerformClick() } }
+    $btnSpecs += @{ Text = $(if ($Script:Packaged) { 'Open settings folder' } else { 'Open logs' }); Kind = 'secondary'; Click = { $miOpenLogs.PerformClick() } }
     if (-not $Script:Packaged) {
         $btnSpecs += @{ Text = 'Reconfigure...';      Kind = 'secondary'; Click = { $miReconfigure.PerformClick() } }
         $btnSpecs += @{ Text = 'Check for updates';   Kind = 'secondary'; Click = { $miCheckUpdates.PerformClick() } }

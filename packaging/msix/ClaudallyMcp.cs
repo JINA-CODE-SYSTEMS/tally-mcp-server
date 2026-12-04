@@ -191,8 +191,20 @@ internal static class ClaudallyMcp
         string root = AppDomain.CurrentDomain.BaseDirectory;
         string node = Path.Combine(root, "node-portable", "node.exe"); // same place as the classic installer, so the scripts that look for it agree
         string script = Path.Combine(root, "dist", "index.mjs");
+        // "claudally-mcp.exe --client-config <args>" runs the connect tool instead of the server.
+        // Windows refuses ("Access is denied") to start a program inside a Store package from a
+        // process outside it, and the PowerShell windows the tray opens are outside it. This
+        // launcher is reached through the alias, which Windows always starts inside the package, so
+        // the scripts go through it to reach node.
+        if (args.Length > 0 && args[0] == "--client-config")
+        {
+            script = Path.Combine(root, "dist", "client-config.mjs");
+            string[] rest = new string[args.Length - 1];
+            Array.Copy(args, 1, rest, 0, rest.Length);
+            args = rest;
+        }
         if (!File.Exists(node)) return Fail("node.exe is missing from the package: " + node);
-        if (!File.Exists(script)) return Fail("the server script is missing from the package: " + script);
+        if (!File.Exists(script)) return Fail("a script is missing from the package: " + script);
 
         string state = Environment.GetEnvironmentVariable("CLAUDALLY_STATE_DIR");
         if (state == null || state.Trim().Length == 0 || !Path.IsPathRooted(state))

@@ -562,7 +562,7 @@ function Test-TallyRunningAgain {
 function Invoke-EnvChangeApply {
     param([string]$What, [switch]$AlreadyConfirmed)
     if ($State.DeploymentMode -eq 'local') {
-        [System.Windows.Forms.MessageBox]::Show("$What`r`n`r`nYour AI app picks this up the next time it starts Tally: quit it completely (closing the window is not enough) and open it again.", 'Claudally', 'OK', 'Information') | Out-Null
+        [System.Windows.Forms.MessageBox]::Show("$What`r`n`r`nTo make this take effect, quit your AI app completely (closing its window is not enough) and open it again.", 'Claudally', 'OK', 'Information') | Out-Null
         return
     }
     $later = "The setting is saved, but the Claudally service is still using the old one. It takes effect the next time the service restarts (tray menu: Restart service)."

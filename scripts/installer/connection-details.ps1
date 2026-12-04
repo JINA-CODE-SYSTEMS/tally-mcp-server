@@ -53,14 +53,27 @@ if (-not (Test-Path -LiteralPath $bundledNode)) {
     Write-Host "[warn] bundled Node not found; falling back to $bundledNode (expected on a from-source install)"
 }
 
+# Microsoft Store (MSIX) install (#53). Windows refuses to start a program that sits inside a Store
+# package from a process outside the package ("Access is denied"), and this script is usually run
+# from a PowerShell window that is outside it. So node is reached through the claudally-mcp.exe
+# launcher: Windows starts that inside the package wherever it is called from.
+$packaged = ($env:CLAUDALLY_PACKAGED -eq '1') -or ($InstallDir -match '\\WindowsApps\\')
+$storeLauncher = Join-Path $env:LOCALAPPDATA 'Microsoft\WindowsApps\claudally-mcp.exe'
+
 $cliArgs = @($cli, 'show', '--install-root', $InstallDir, '--node', $bundledNode)
 # Microsoft Store (MSIX) install (#53): show the launcher command, not a path inside the package.
-if ($env:CLAUDALLY_PACKAGED -eq '1') {
-    $cliArgs += @('--launch-command', (Join-Path $env:LOCALAPPDATA 'Microsoft\WindowsApps\claudally-mcp.exe'))
+if ($packaged) {
+    $cliArgs += @('--launch-command', $storeLauncher)
 }
 if ($Json) { $cliArgs += '--json' }
 
-$raw = & $bundledNode @cliArgs 2>&1
+if ($packaged) {
+    # $cliArgs[0] is the script path, which the launcher supplies itself.
+    $launcherArgs = @('--client-config') + $cliArgs[1..($cliArgs.Count - 1)]
+    $raw = & $storeLauncher @launcherArgs 2>&1
+} else {
+    $raw = & $bundledNode @cliArgs 2>&1
+}
 $exit = $LASTEXITCODE
 $text = ($raw | Out-String).TrimEnd()
 
