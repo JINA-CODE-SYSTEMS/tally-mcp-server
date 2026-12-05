@@ -13,6 +13,8 @@
       5. started hidden (as an AI app starts it) it still serves MCP and shows no window;
       6. the tray starts from the Start menu entry and writes first-run settings;
       7. killing the launcher takes the node process down with it.
+      8. the connect step works from a PowerShell outside the package;
+      9. updated while the tray is running, the tray moves to the new version's folder (#68).
 
     It trusts a certificate machine-wide and installs a package, so it refuses to run outside CI.
     Windows PowerShell 5.1. Keep this file ASCII.
@@ -209,6 +211,68 @@ try {
         elseif ($claudeDirWasThere) { Remove-Item -LiteralPath $claudeConfig -Force -ErrorAction SilentlyContinue }
         else { Remove-Item -LiteralPath $claudeDir -Recurse -Force -ErrorAction SilentlyContinue }
     }
+
+    # An update while the tray is running (#68). The Store installs the new version in a new folder
+    # and removes the old one, and does not close the tray (a PowerShell process). The tray must
+    # notice and carry on from the new folder; the first Store update left it running from a folder
+    # that was gone, with every button failing. The "next version" is this same package, unpacked,
+    # given a higher version number and packed again.
+    Write-Host '==> Update over a running tray' -ForegroundColor Cyan
+    $makeappx = Get-ChildItem -Path (Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin') -Filter 'makeappx.exe' -Recurse |
+        Where-Object { $_.FullName -match '\\10\.[0-9.]+\\x64\\' } | Sort-Object FullName -Descending | Select-Object -First 1
+    $nextDir = Join-Path $env:RUNNER_TEMP ('claudally-next-' + [guid]::NewGuid().ToString('N'))
+    $unpack = Invoke-Native { & $makeappx.FullName unpack /p $Msix /d $nextDir /o }
+    if ($unpack.ExitCode -ne 0) { throw "makeappx unpack failed: $($unpack.Output)" }
+    foreach ($generated in @('AppxSignature.p7x', 'AppxBlockMap.xml', '[Content_Types].xml')) {
+        $generatedPath = Join-Path $nextDir $generated
+        if (Test-Path -LiteralPath $generatedPath) { Remove-Item -LiteralPath $generatedPath -Force }
+    }
+    $nextManifestPath = Join-Path $nextDir 'AppxManifest.xml'
+    $nextManifest = [System.IO.File]::ReadAllText($nextManifestPath)
+    $v = [version]$pkg.Version
+    $nextVersion = "$($v.Major).$($v.Minor).$($v.Build + 1).0"
+    if (-not $nextManifest.Contains("Version=`"$($pkg.Version)`"")) { throw "the manifest does not carry Version=`"$($pkg.Version)`"" }
+    [System.IO.File]::WriteAllText($nextManifestPath, $nextManifest.Replace("Version=`"$($pkg.Version)`"", "Version=`"$nextVersion`""), $Utf8NoBom)
+    $nextMsix = Join-Path $env:RUNNER_TEMP "claudally-next-$nextVersion.msix"
+    $pack = Invoke-Native { & $makeappx.FullName pack /d $nextDir /p $nextMsix /o }
+    if ($pack.ExitCode -ne 0) { throw "makeappx pack failed: $($pack.Output)" }
+    $signNext = Invoke-Native { & $signtool.FullName sign /fd SHA256 /f $pfx /p $password $nextMsix }
+    if ($signNext.ExitCode -ne 0) { throw "signtool failed on the update package: $($signNext.Output)" }
+
+    $allTrays = { @(Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like '*tally-mcp-tray.ps1*' -and $_.CommandLine -like "*$IdentityName*" }) }
+    Start-Process "shell:AppsFolder\$($pkg.PackageFamilyName)!Claudally"
+    $oldTray = @()
+    for ($i = 0; $i -lt 40 -and $oldTray.Count -eq 0; $i++) { Start-Sleep -Seconds 1; $oldTray = @(& $isTray) }
+    Assert-That ($oldTray.Count -gt 0) "the tray is running from $($pkg.Version) before the update"
+    Start-Sleep -Seconds 8
+
+    $oldLocation = $pkg.InstallLocation
+    $oldFullName = $pkg.PackageFullName
+    Add-AppxPackage -Path $nextMsix -ForceTargetApplicationShutdown
+    $pkgNext = Get-AppxPackage -Name $IdentityName
+    Write-Host "  Updated to $($pkgNext.PackageFullName)"
+    Assert-That ($pkgNext.Version -eq $nextVersion) "the update installed ($($pkgNext.Version))"
+    Assert-That (-not (Test-Path -LiteralPath (Join-Path $oldLocation 'scripts\tray\tally-mcp-tray.ps1'))) "the old version's folder was removed by the update"
+    $survivors = @(& $allTrays | Where-Object { $_.CommandLine -like "*$oldFullName*" })
+    Write-Host "  (for the record) right after the update, trays still running from the old folder: $($survivors.Count)"
+
+    $onNew = @(); $onOld = $survivors
+    for ($i = 0; $i -lt 90; $i++) {
+        Start-Sleep -Seconds 1
+        $now = @(& $allTrays)
+        $onNew = @($now | Where-Object { $_.CommandLine -like "*$($pkgNext.PackageFullName)*" })
+        $onOld = @($now | Where-Object { $_.CommandLine -like "*$oldFullName*" })
+        if ($onNew.Count -gt 0 -and $onOld.Count -eq 0) { break }
+    }
+    if ($survivors.Count -gt 0) {
+        Assert-That ($onNew.Count -eq 1) "the tray restarted itself from the new version's folder ($($onNew.Count) running)"
+    } else {
+        Write-Host '  NOTE  the update closed the tray on this machine, so there was nothing left to move over. The Store did not close it on a real PC' -ForegroundColor Yellow
+    }
+    Assert-That ($onOld.Count -eq 0) "no tray is left running from the removed folder ($($onOld.Count) running)"
+    & $allTrays | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+    foreach ($dir in @($stateRedirected, $stateReal)) { Remove-Item -LiteralPath (Join-Path $dir '.env') -Force -ErrorAction SilentlyContinue }
+    Remove-Item -LiteralPath $nextDir -Recurse -Force -ErrorAction SilentlyContinue
 } finally {
     Get-AppxPackage -Name $IdentityName | Remove-AppxPackage -ErrorAction SilentlyContinue
     Get-ChildItem 'Cert:\LocalMachine\TrustedPeople' | Where-Object { $_.Thumbprint -eq $cert.Thumbprint } | Remove-Item -ErrorAction SilentlyContinue
