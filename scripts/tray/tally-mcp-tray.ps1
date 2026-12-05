@@ -2242,9 +2242,85 @@ function Update-TrayUi {
     $tray.Text = $tip
 }
 
+# ---------------------------------------------------------------------------
+# Store update (#68). A Store install lives in a folder named after its version. When the Store
+# updates Claudally it installs the new version in a new folder and removes the old one, but it
+# does not close this tray: the tray is a PowerShell process, which Windows does not count as part
+# of the package. Left alone it would go on running from a folder that no longer exists, and every
+# action that reads from the install folder would fail ("Connect script not found at ...").
+# So on each poll: if this script's own file has gone, find where the package lives now and start
+# the tray from there, then exit. If the package is nowhere for two minutes it was uninstalled, and
+# the tray exits.
+# ---------------------------------------------------------------------------
+$script:TrayScriptPath   = $PSCommandPath
+$script:InstallGonePolls = 0
+$script:TrayHandingOver  = $false
+
+function Get-CurrentPackageDir {
+    # The folder name is <Name>_<Version>_<Architecture>__<PublisherId>; the name finds the package.
+    $name = ((Split-Path -Leaf $InstallDir) -split '_')[0]
+    if (-not $name) { return $null }
+    $found = @(Get-AppxPackage -Name $name -ErrorAction Stop | Where-Object { $_.InstallLocation }) |
+        Sort-Object { [version]$_.Version } -Descending | Select-Object -First 1
+    if ($found) { return ([string]$found.InstallLocation).TrimEnd('\') }
+    return $null
+}
+
+function Exit-Tray {
+    try { $tray.Visible = $false; $tray.Dispose() } catch { }
+    [System.Windows.Forms.Application]::Exit()
+}
+
+function Invoke-InstallMovedCheck {
+    if (-not $Script:Packaged -or $script:TrayHandingOver) { return }
+    if (Test-Path -LiteralPath $script:TrayScriptPath) { $script:InstallGonePolls = 0; return }
+    $script:InstallGonePolls++
+
+    $newDir = $null
+    try { $newDir = Get-CurrentPackageDir } catch { }
+    $newScript = $null
+    if ($newDir) { $newScript = Join-Path $newDir 'scripts\tray\tally-mcp-tray.ps1' }
+    if (-not $newScript -or -not (Test-Path -LiteralPath $newScript)) {
+        # Mid-update the old folder can be gone a moment before the new one is registered: wait.
+        # Still nothing after two minutes means Claudally was uninstalled.
+        $pollMs = [Math]::Max(1000, $PollIntervalSec * 1000)
+        if ($script:InstallGonePolls * $pollMs -ge 120000) { $script:TrayHandingOver = $true; Exit-Tray }
+        return
+    }
+
+    $dashboardOpen = $false
+    try { $dashboardOpen = [bool]($script:Dashboard -and -not $script:Dashboard.IsDisposed -and $script:Dashboard.Visible) } catch { }
+    $arguments = "-ExecutionPolicy Bypass -NoProfile -File `"$newScript`" -InstallDir `"$newDir`""
+    if ($dashboardOpen) { $arguments += ' -ShowDashboard' }
+
+    # The new tray refuses to start while this one holds the single-instance mutex, so let go first.
+    $script:TrayHandingOver = $true
+    try { $script:SingletonMutex.ReleaseMutex() } catch { }
+    try {
+        # Started as Claudally.exe starts it: no console is ever created, so nothing flashes. The
+        # environment (CLAUDALLY_PACKAGED, CLAUDALLY_STATE_DIR) is inherited from this process.
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+        $psi.Arguments = $arguments
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
+        if (Test-Path -LiteralPath $StateDir) { $psi.WorkingDirectory = $StateDir }
+        $started = [System.Diagnostics.Process]::Start($psi)
+        if ($started) { $started.Dispose() }
+    } catch {
+        # Could not start the new one: stay up, take the mutex back and try again on the next poll.
+        try { [void]$script:SingletonMutex.WaitOne(0) } catch { }
+        $script:TrayHandingOver = $false
+        return
+    }
+    Exit-Tray
+}
+
 $timer = New-Object System.Windows.Forms.Timer
 $timer.Interval = [Math]::Max(1000, $PollIntervalSec * 1000)
 $timer.Add_Tick({
+    try { Invoke-InstallMovedCheck } catch { }
+    if ($script:TrayHandingOver) { return }
     Invoke-StatusPoll
     Complete-UpdateCheck
     Update-TrayUi
